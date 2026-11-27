@@ -7,6 +7,7 @@
 #ifdef USE_FASTCON_DISCOVERY
 #include "esphome/components/esp32_ble/ble.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
+#include "esphome/components/text_sensor/text_sensor.h"
 #endif
 #include <initializer_list>
 #include <mutex>
@@ -52,6 +53,8 @@ namespace esphome
                 max_lights_ = max_lights;
                 scan_timeout_ms_ = uint32_t(timeout_s) * 1000;
             }
+            void set_discovery_state_sensor(text_sensor::TextSensor *sensor) { discovery_state_sensor_ = sensor; }
+            void set_discovery_frames_sensor(text_sensor::TextSensor *sensor) { discovery_frames_sensor_ = sensor; }
             bool parse_device(const esp32_ble_tracker::ESPBTDevice &device) override;
             void on_scan_end() override
             {
@@ -139,6 +142,12 @@ namespace esphome
             void setup_preferences_();
             bool save_discovery_();
 #ifdef USE_FASTCON_DISCOVERY
+            text_sensor::TextSensor *discovery_state_sensor_{nullptr};
+            text_sensor::TextSensor *discovery_frames_sensor_{nullptr};
+            uint32_t diagnostic_last_publish_{0};
+            uint32_t diagnostic_frames_count_{0};
+            std::deque<std::string> diagnostic_frames_;
+            void publish_diagnostics_(uint32_t now);
             enum class DiscoveryIO { SEND, DRAIN, SCAN, STOPPING, REST };
             esp32_ble_tracker::ESP32BLETracker *tracker_{nullptr};
             DiscoveryIO discovery_io_{DiscoveryIO::SEND};

@@ -2,7 +2,11 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 import esphome.final_validate as fv
 from esphome import automation
-from esphome.components import esp32_ble, esp32_ble_tracker, light
+from esphome.components import esp32_ble, esp32_ble_tracker, light, text_sensor
+
+AUTO_LOAD = ["text_sensor"]
+CONF_DISCOVERY_STATE = "discovery_state"
+CONF_DISCOVERY_FRAMES = "discovery_frames"
 from esphome.const import CONF_ID, CONF_LIGHT_ID
 
 DEPENDENCIES = ["esp32_ble"]
@@ -91,7 +95,8 @@ def validate_mesh_key(value):
 
 def validate_discovery(config):
     if config[CONF_MESH_KEY] == "auto":
-        config[CONF_DISCOVERY] = DISCOVERY_SCHEMA(config.get(CONF_DISCOVERY, {}))
+        if CONF_DISCOVERY not in config:
+            config[CONF_DISCOVERY] = DISCOVERY_SCHEMA({})
     elif CONF_DISCOVERY in config:
         raise cv.Invalid("discovery requires mesh_key: auto", [CONF_DISCOVERY])
     return config
@@ -101,6 +106,8 @@ DISCOVERY_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_MAX_LIGHTS, default=4): cv.int_range(min=1, max=16),
         cv.Optional(CONF_SCAN_TIMEOUT_S, default=30): cv.int_range(min=1, max=600),
+        cv.Optional(CONF_DISCOVERY_STATE, default={"name": "Discovery State"}): text_sensor.text_sensor_schema(),
+        cv.Optional(CONF_DISCOVERY_FRAMES, default={"name": "Discovery Frames"}): text_sensor.text_sensor_schema(),
         cv.GenerateID(esp32_ble_tracker.CONF_ESP32_BLE_ID): cv.use_id(
             esp32_ble_tracker.ESP32BLETracker
         ),
@@ -169,6 +176,10 @@ async def to_code(config):
     if config[CONF_MESH_KEY] == "auto":
         cg.add_define("USE_FASTCON_DISCOVERY")
         discovery = config[CONF_DISCOVERY]
+        state_sensor = await text_sensor.new_text_sensor(discovery[CONF_DISCOVERY_STATE])
+        frames_sensor = await text_sensor.new_text_sensor(discovery[CONF_DISCOVERY_FRAMES])
+        cg.add(var.set_discovery_state_sensor(state_sensor))
+        cg.add(var.set_discovery_frames_sensor(frames_sensor))
         await esp32_ble_tracker.register_ble_device(var, discovery)
         tracker = await cg.get_variable(discovery[esp32_ble_tracker.CONF_ESP32_BLE_ID])
         cg.add(var.set_discovery(

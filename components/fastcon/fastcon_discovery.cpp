@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdio>
 #include "esphome/core/log.h"
 #include "fastcon_controller.h"
 #include "fastcon_light.h"
@@ -182,10 +183,51 @@ namespace esphome
             this->bind_slots_();
         }
 
+        void FastconController::publish_diagnostics_(uint32_t now)
+        {
+            if (now - diagnostic_last_publish_ < 1000) return;
+            diagnostic_last_publish_ = now;
+            static const char *const phases[] = {"FACTORY", "RECOVERY", "ENUMERATE", "DONE", "FAILED"};
+            static const char *const ios[] = {"SEND", "DRAIN", "SCAN", "STOPPING", "REST"};
+            char state[180];
+            snprintf(state, sizeof(state), "phase=%s candidate=%u claimed=%u/%u failed=%u io=%s scan_started=%u confirmed=%u frames=%lu",
+                     phases[static_cast<unsigned>(discovery_.phase)], unsigned(discovery_.candidate), unsigned(claimed_count_()),
+                     unsigned(max_lights_), unsigned(discovery_failed_), ios[static_cast<unsigned>(discovery_io_)],
+                     unsigned(scan_started_), unsigned(mesh_key_confirmed_), static_cast<unsigned long>(diagnostic_frames_count_));
+            if (discovery_state_sensor_ != nullptr) discovery_state_sensor_->publish_state(state);
+            if (discovery_frames_sensor_ != nullptr) {
+                // Home Assistant states are limited to 255 characters. Retain five
+                // internally, but publish the newest complete lines that fit.
+                std::string frames;
+                for (auto it = diagnostic_frames_.rbegin(); it != diagnostic_frames_.rend(); ++it) {
+                    if (frames.size() + it->size() + (frames.empty() ? 0 : 1) > 255) break;
+                    frames = *it + (frames.empty() ? "" : "\n" + frames);
+                }
+                discovery_frames_sensor_->publish_state(frames);
+            }
+        }
+
         bool FastconController::parse_device(const esp32_ble_tracker::ESPBTDevice &device)
         {
-            if (this->tracker_ == nullptr || (this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) ||
-                this->discovery_failed_ || this->restart_discovery_)
+            const bool gate_open = this->tracker_ != nullptr && (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING) &&
+                                   !this->discovery_failed_ && !this->restart_discovery_;
+            for (const auto &manufacturer : device.get_manufacturer_datas()) {
+                if (manufacturer.uuid != esp32_ble_tracker::ESPBTUUID::from_uint16(0xfff0)) continue;
+                ++diagnostic_frames_count_;
+                std::array<uint8_t, 6> did{};
+                bool accept = decode_factory_identity(manufacturer.data, did);
+                uint64_t mac = device.address_uint64();
+                char line[128];
+                int n = snprintf(line, sizeof(line), "%02X:%02X:%02X:%02X:%02X:%02X size=%u accept_factory=%u gate_open=%u ",
+                    unsigned((mac >> 40) & 255), unsigned((mac >> 32) & 255), unsigned((mac >> 24) & 255),
+                    unsigned((mac >> 16) & 255), unsigned((mac >> 8) & 255), unsigned(mac & 255),
+                    unsigned(manufacturer.data.size()), unsigned(accept), unsigned(gate_open));
+                for (size_t i = 0; i < std::min<size_t>(8, manufacturer.data.size()); ++i)
+                    n += snprintf(line + n, sizeof(line) - n, "%02X", manufacturer.data[i]);
+                if (diagnostic_frames_.size() == 5) diagnostic_frames_.pop_front();
+                diagnostic_frames_.emplace_back(line);
+            }
+            if (!gate_open)
                 return false;
             bool handled = false;
             for (const auto &manufacturer : device.get_manufacturer_datas())

@@ -155,6 +155,7 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
             if (this->tracker_ != nullptr)
             {
+                this->publish_diagnostics_(now);
                 if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())
                     return;
                 this->discovery_loop_(now);

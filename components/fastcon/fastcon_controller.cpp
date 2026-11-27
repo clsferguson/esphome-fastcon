@@ -84,7 +84,7 @@ namespace esphome
                 {
 #ifdef USE_FASTCON_DISCOVERY
                     if (this->tracker_ != nullptr && !this->ready())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "gap_adv_data_reject"; }
 #endif
                     ESP_LOGW(TAG, "Bluetooth controller rejected the advertising data (status %d)",
                              (int) param->adv_data_raw_cmpl.status);
@@ -95,7 +95,7 @@ namespace esphome
                 {
 #ifdef USE_FASTCON_DISCOVERY
                     if (this->tracker_ != nullptr && !this->ready())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "gap_adv_start_failed"; }
 #endif
                     ESP_LOGW(TAG, "Bluetooth controller failed to start advertising (status %d)",
                              (int) param->adv_start_cmpl.status);
@@ -110,7 +110,7 @@ namespace esphome
                 {
 #ifdef USE_FASTCON_DISCOVERY
                     if (this->tracker_ != nullptr && !this->ready())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "gap_adv_stop_failed"; }
 #endif
                     ESP_LOGW(TAG, "Bluetooth controller failed to stop advertising (status %d)",
                              (int) param->adv_stop_cmpl.status);
@@ -129,7 +129,7 @@ namespace esphome
                     {
                         ESP_LOGW(TAG, "Discovery scan start failed (status %d); candidate retained without a listen window",
                                  (int) param->scan_start_cmpl.status);
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "gap_scan_start_fail"; }
                     }
                 }
                 break;
@@ -140,7 +140,7 @@ namespace esphome
                 {
                     ESP_LOGW(TAG, "Discovery scan stop failed (status %d); candidate retained",
                              (int) param->scan_stop_cmpl.status);
-                    this->discovery_failed_ = true;
+                    { this->discovery_failed_ = true; this->discovery_failure_reason_ = "gap_scan_stop_fail"; }
                 }
                 break;
 #endif
@@ -246,7 +246,7 @@ namespace esphome
                 {
 #ifdef USE_FASTCON_DISCOVERY
                     if (this->tracker_ != nullptr && !this->ready())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "adv_data_rejected"; }
 #endif
                     ESP_LOGW(TAG, "Error setting raw advertisement data (err=%d): %s", err, esp_err_to_name(err));
                     return;
@@ -257,7 +257,7 @@ namespace esphome
                 {
 #ifdef USE_FASTCON_DISCOVERY
                     if (this->tracker_ != nullptr && !this->ready())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "adv_start_failed"; }
 #endif
                     ESP_LOGW(TAG, "Error starting advertisement (err=%d): %s", err, esp_err_to_name(err));
                     return;

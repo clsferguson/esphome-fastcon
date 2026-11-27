@@ -81,6 +81,7 @@ namespace esphome
             {
                 this->discovery_stopped_ = false;
                 this->discovery_failed_ = false;
+                this->discovery_failure_reason_.clear();
                 this->failure_reported_ = false;
                 this->probe_id_ = 1;
                 this->heartbeat_seen_ = false;
@@ -122,7 +123,7 @@ namespace esphome
                     this->discovery_.key[i] = (random >> (8 * i)) & 0xff;
                 // One SHARED controller key, not a different key per bulb: group 0 must work.
                 if (!this->save_discovery_())
-                    this->discovery_failed_ = true;
+                    { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
             }
             if (this->discovery_.phase == DiscoveryPhase::RECOVERY && this->discovery_.candidate >= 10000)
                 this->discovery_.phase = DiscoveryPhase::FAILED;
@@ -175,7 +176,7 @@ namespace esphome
             if (!this->save_discovery_())
             {
                 bulb.claimed = 0;
-                this->discovery_failed_ = true;
+                { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                 return;
             }
             ESP_LOGI(TAG, "Discovered light_id=%u mesh_key=%02X%02X%02X%02X", bulb.light_id,
@@ -190,10 +191,10 @@ namespace esphome
             static const char *const phases[] = {"FACTORY", "RECOVERY", "ENUMERATE", "DONE", "FAILED"};
             static const char *const ios[] = {"SEND", "DRAIN", "SCAN", "STOPPING", "REST"};
             char state[180];
-            snprintf(state, sizeof(state), "phase=%s candidate=%u claimed=%u/%u failed=%u io=%s scan_started=%u confirmed=%u frames=%lu",
+            snprintf(state, sizeof(state), "phase=%s candidate=%u claimed=%u/%u failed=%u io=%s scan_started=%u confirmed=%u frames=%lu reason=%s self=%lu",
                      phases[static_cast<unsigned>(discovery_.phase)], unsigned(discovery_.candidate), unsigned(claimed_count_()),
                      unsigned(max_lights_), unsigned(discovery_failed_), ios[static_cast<unsigned>(discovery_io_)],
-                     unsigned(scan_started_), unsigned(mesh_key_confirmed_), static_cast<unsigned long>(diagnostic_frames_count_));
+                     unsigned(scan_started_), unsigned(mesh_key_confirmed_), static_cast<unsigned long>(diagnostic_frames_count_), discovery_failure_reason_.empty() ? "none" : discovery_failure_reason_.c_str(), static_cast<unsigned long>(self_frames_));
             if (discovery_state_sensor_ != nullptr) discovery_state_sensor_->publish_state(state);
             if (discovery_frames_sensor_ != nullptr) {
                 // Home Assistant states are limited to 255 characters. Retain five
@@ -214,6 +215,7 @@ namespace esphome
             for (const auto &manufacturer : device.get_manufacturer_datas()) {
                 if (manufacturer.uuid != esp32_ble_tracker::ESPBTUUID::from_uint16(0xfff0)) continue;
                 ++diagnostic_frames_count_;
+                if (device.address_uint64() == 0xA0B765DC93DDULL) { ++self_frames_; continue; }
                 std::array<uint8_t, 6> did{};
                 bool accept = decode_factory_identity(manufacturer.data, did);
                 uint64_t mac = device.address_uint64();
@@ -274,7 +276,7 @@ namespace esphome
                     this->discovery_.count++;
                     this->factory_seen_[index] = true;
                     if (!this->save_discovery_())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                     continue;
                 }
                 uint8_t id = 0;
@@ -414,7 +416,7 @@ namespace esphome
             if (pending)
                 ESP_LOGW(TAG, "Factory keying partially confirmed; pending identities retained. Reboot to retry");
             if (!this->save_discovery_())
-                this->discovery_failed_ = true;
+                { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
             if (found)
             {
                 // Predictable final state: ON, full brightness, color unchanged.
@@ -448,13 +450,13 @@ namespace esphome
                         // A lost confirmation must NOT discard a key already written to
                         // a bulb. Keep pending records and stop; reboot retries with it.
                         ESP_LOGW(TAG, "Factory keying unconfirmed; saved pending identities retained. Reboot to retry");
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "pending_unconfirmed"; }
                     }
                     else
                     {
                         this->discovery_.phase = DiscoveryPhase::RECOVERY;
                         if (!this->save_discovery_())
-                            this->discovery_failed_ = true;
+                            { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                         ESP_LOGI(TAG, "Recovering app key: one all-bulbs ON probe per key, progress %u/10000", this->discovery_.candidate);
                     }
                 }
@@ -471,7 +473,7 @@ namespace esphome
                     this->mesh_key_confirmed_ = false;
                     this->probe_id_ = 1;
                     if (!this->save_discovery_())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                 }
                 else
                 {
@@ -479,7 +481,7 @@ namespace esphome
                     this->recovery_wake_sent_ = false;
                     // Checkpoint every 50 keys, not every packet: bound flash wear.
                     if (this->discovery_.candidate % 50 == 0 && !this->save_discovery_())
-                        this->discovery_failed_ = true;
+                        { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                     if (this->discovery_.candidate % 500 == 0)
                         ESP_LOGI(TAG, "App-key recovery progress: %u/10000", this->discovery_.candidate);
                     if (this->discovery_.candidate == 10000)
@@ -498,7 +500,7 @@ namespace esphome
                         this->discovery_.phase = DiscoveryPhase::RECOVERY;
                         this->discovery_.key_known = 0;
                         if (!this->save_discovery_())
-                            this->discovery_failed_ = true;
+                            { this->discovery_failed_ = true; this->discovery_failure_reason_ = "nvs_save_failed"; }
                     }
                     else
                         this->finish_discovery_();
@@ -515,8 +517,25 @@ namespace esphome
             }
             if (this->discovery_failed_)
             {
+                if (this->failure_reported_ && this->discovery_io_ == DiscoveryIO::REST && now - this->discovery_io_started_ >= 10000)
+                {
+                    // Do not resume transmissions until a failed persistence operation succeeds.
+                    if (this->discovery_failure_reason_ == "nvs_save_failed" && !this->save_discovery_()) {
+                        this->discovery_io_started_ = now;
+                        return;
+                    }
+                    this->discovery_failed_ = false;
+                    this->failure_reported_ = false;
+                    this->discovery_failure_reason_.clear();
+                    this->scan_started_ = false;
+                    this->scan_finished_ = false;
+                    this->restart_discovery_ = false;
+                    this->discovery_io_ = DiscoveryIO::SEND;
+                    return;
+                }
                 if (!this->failure_reported_)
                 {
+                    this->discovery_io_started_ = now;
                     ESP_LOGW(TAG, "Discovery stopped; progress and pending keys retained. Reboot to retry or use fastcon.set_mesh_key");
                     this->save_discovery_();
                     this->failure_reported_ = true;
@@ -527,7 +546,10 @@ namespace esphome
                     this->discovery_io_ = DiscoveryIO::STOPPING;
                 }
                 else if (this->discovery_io_ != DiscoveryIO::STOPPING || this->scan_finished_)
+                {
+                    if (this->discovery_io_ != DiscoveryIO::REST) this->discovery_io_started_ = now;
                     this->discovery_io_ = DiscoveryIO::REST;
+                }
                 this->clear_queue();
                 return;
             }
@@ -562,7 +584,7 @@ namespace esphome
                 else if (now - this->discovery_io_started_ > 3000)
                 {
                     ESP_LOGW(TAG, "Discovery scan start not confirmed; stopping without advancing the key candidate");
-                    this->discovery_failed_ = true;
+                    { this->discovery_failed_ = true; this->discovery_failure_reason_ = "scan_unconfirmed"; }
                 }
                 break;
             case DiscoveryIO::STOPPING:
@@ -577,7 +599,7 @@ namespace esphome
                         else
                         {
                             ESP_LOGW(TAG, "Discovery scan ended without a complete listen window; key candidate retained");
-                            this->discovery_failed_ = true;
+                            { this->discovery_failed_ = true; this->discovery_failure_reason_ = "incomplete_listen"; }
                         }
                     }
                     this->restart_discovery_ = false;
@@ -587,7 +609,7 @@ namespace esphome
                 else if (now - this->discovery_io_started_ > 3000)
                 {
                     ESP_LOGW(TAG, "Discovery scan did not finish; stopping without advancing the key candidate");
-                    this->discovery_failed_ = true;
+                    { this->discovery_failed_ = true; this->discovery_failure_reason_ = "scan_not_finished"; }
                 }
                 break;
             case DiscoveryIO::REST:

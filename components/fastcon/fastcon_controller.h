@@ -172,6 +172,8 @@ namespace esphome
             bool mesh_key_confirmed_{false}; // heartbeat evidence, independent of slot allocation
             bool discovery_stopped_{false}; // bounded partial success; FACTORY stays resumable in NVS
             bool discovery_failed_{false};
+            std::string discovery_failure_reason_;
+            uint32_t self_frames_{0};
             bool failure_reported_{false};
             bool discovery_radio_ready_{false};
             void setup_discovery_();

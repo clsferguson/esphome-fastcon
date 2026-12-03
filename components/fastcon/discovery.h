@@ -25,6 +25,11 @@ namespace esphome
             uint8_t claimed{0};
             std::array<uint8_t, 6> did{}; // identity bytes, in the bulb's wire order
             uint64_t mac{0};
+
+            // A sparse owner import retains slot positions with zero-initialized
+            // holes. Neither a known mapping nor a pending assignment may move.
+            bool empty() const { return light_id == 0 && claimed == 0 && did == std::array<uint8_t, 6>{} && mac == 0; }
+            bool pending() const { return light_id != 0 && claimed == 0; }
         };
 
         // Fixed-size, versioned record: one atomic ESPHome preference per controller.

@@ -152,6 +152,34 @@ namespace esphome
             }
         }
 
+        bool FastconController::save_owner_discovery_(const DiscoveryRecord &candidate)
+        {
+            // Global ESP32 sync can partly succeed before reporting failure.
+            // Preflush unrelated staged writes, then restore the old staged blob
+            // on candidate failure so a later sync cannot resurrect a rejected ID.
+            // Live records, bindings and sensors change only after durable success.
+            if (!global_preferences->sync())
+                return false;
+            if (!this->preference_.save(&candidate) || !global_preferences->sync())
+            {
+                this->preference_.save(&this->discovery_);
+                global_preferences->sync();
+                return false;
+            }
+            this->discovery_ = candidate;
+            if (this->mac_sensor_ != nullptr) this->mac_sensor_->refresh();
+            if (this->key_sensor_ != nullptr) this->key_sensor_->refresh();
+            return true;
+        }
+
+        uint8_t FastconController::free_bulb_index_() const
+        {
+            for (uint8_t i = 0; i < this->discovery_.count && i < this->max_lights_; i++)
+                if (this->discovery_.bulbs[i].empty())
+                    return i;
+            return this->discovery_.count < this->max_lights_ ? this->discovery_.count : 255;
+        }
+
         bool FastconController::import_mesh(const std::string &text, const std::vector<uint8_t> &light_ids,
                                              bool replace_existing)
         {
@@ -208,22 +236,12 @@ namespace esphome
                 }
             }
             // Do NOT use apply_mesh_key: that path intentionally schedules ON enumeration.
-            // Stage+sync before touching live key, mappings, queue or sensors. Restore the
-            // old queued preference too if sync fails, so a later sync cannot commit it.
-            if (!global_preferences->sync())
+            if (!this->save_owner_discovery_(candidate))
             {
-                this->report_pairing_("storage_error", true);
-                return false;
-            }
-            if (!this->preference_.save(&candidate) || !global_preferences->sync())
-            {
-                this->preference_.save(&this->discovery_);
-                global_preferences->sync();
                 this->report_pairing_("storage_error", true);
                 return false;
             }
             this->clear_queue_for_key_change_();
-            this->discovery_ = candidate;
             this->mesh_key_ = key;
             this->mesh_key_confirmed_ = false;
             this->enumeration_seen_ = {};
@@ -264,14 +282,11 @@ namespace esphome
                 for (uint8_t i = 0; i < this->discovery_.count; i++)
                     if (this->discovery_.bulbs[i].light_id == light_id)
                     {
-                        const auto previous = this->discovery_;
-                        this->discovery_.bulbs[i].claimed = 2;
-                        this->discovery_.key_known = 1;
-                        if (!this->save_discovery_())
+                        auto candidate = this->discovery_;
+                        candidate.bulbs[i].claimed = 2;
+                        candidate.key_known = 1;
+                        if (!this->save_owner_discovery_(candidate))
                         {
-                            this->discovery_ = previous;
-                            this->preference_.save(&previous);
-                            global_preferences->sync();
                             this->report_pairing_("storage_error", true);
                             return false;
                         }
@@ -295,16 +310,14 @@ namespace esphome
                 for (auto *light : this->lights_)
                     if (light->get_slot() == 0 && light->get_light_id() == light_id)
                         return false;
-                for (index = 0; index < this->discovery_.count; index++)
-                    if (this->discovery_.bulbs[index].light_id == 0) break;
-                if (index >= this->max_lights_) return false;
-                const auto previous = this->discovery_;
-                if (index == this->discovery_.count) this->discovery_.count++;
-                this->discovery_.bulbs[index] = {};
-                this->discovery_.bulbs[index].light_id = light_id;
-                if (!this->save_discovery_())
+                index = this->free_bulb_index_();
+                if (index == 255) return false;
+                auto candidate = this->discovery_;
+                if (index == candidate.count) candidate.count++;
+                candidate.bulbs[index] = {};
+                candidate.bulbs[index].light_id = light_id;
+                if (!this->save_owner_discovery_(candidate))
                 {
-                    this->discovery_ = previous;
                     this->report_pairing_("storage_error", true);
                     return false;
                 }
@@ -360,12 +373,14 @@ namespace esphome
         {
             if (this->pairing_target_ < this->discovery_.count)
                 return this->save_discovery_();
-            if (this->pairing_candidates_.size() != 1 || this->discovery_.count >= this->max_lights_)
+            const uint8_t index = this->free_bulb_index_();
+            if (this->pairing_candidates_.size() != 1 || index == 255)
                 return false;
             const uint8_t number = this->allocate_light_id_();
             if (number == 0)
                 return false;
-            this->pairing_target_ = this->discovery_.count++;
+            this->pairing_target_ = index;
+            if (index == this->discovery_.count) this->discovery_.count++;
             auto &bulb = this->discovery_.bulbs[this->pairing_target_];
             bulb = this->pairing_candidates_.front();
             bulb.light_id = number;
@@ -486,12 +501,12 @@ namespace esphome
                 return;
             }
             for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (!this->discovery_.bulbs[i].claimed)
+                if (this->discovery_.bulbs[i].pending())
                 {
                     this->report_pairing_("pending_retry", true);
                     return;
                 }
-            if (this->discovery_.count >= this->max_lights_ || this->allocate_light_id_() == 0)
+            if (this->free_bulb_index_() == 255 || this->allocate_light_id_() == 0)
             {
                 this->report_pairing_("full", true);
                 return;
@@ -508,7 +523,7 @@ namespace esphome
             }
             uint8_t index = 255;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (!this->discovery_.bulbs[i].claimed && this->discovery_.bulbs[i].light_id != 0)
+                if (this->discovery_.bulbs[i].pending())
                 {
                     index = i; // stable slot order; one pending target per explicit retry
                     break;
@@ -651,11 +666,11 @@ namespace esphome
             this->discovery_io_ = DiscoveryIO::REST;
             this->discovery_io_started_ = millis();
             for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (!this->discovery_.bulbs[i].claimed)
+                if (this->discovery_.bulbs[i].pending())
                     this->report_pairing_("pending_retry", true);
             this->mesh_key_ = this->discovery_.key;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
-                this->restored_pending_[i] = !this->discovery_.bulbs[i].claimed;
+                this->restored_pending_[i] = this->discovery_.bulbs[i].pending();
             this->bind_slots_();
             ESP_LOGI(TAG, "Auto-discovery: phase %u, %u claimed bulbs, %u saved records",
                      (unsigned) this->discovery_.phase, this->claimed_count_(), this->discovery_.count);
@@ -887,19 +902,16 @@ namespace esphome
                         recorded |= light->get_slot() == 0 && light->get_light_id() == id;
                     if (!recorded)
                     {
-                        uint8_t index = 0;
-                        for (; index < this->discovery_.count; index++)
-                            if (this->discovery_.bulbs[index].light_id == 0) break;
-                        if (index < this->max_lights_)
+                        const uint8_t index = this->free_bulb_index_();
+                        if (index != 255)
                         {
-                            const auto previous = this->discovery_;
-                            if (index == this->discovery_.count) this->discovery_.count++;
-                            this->discovery_.bulbs[index] = {};
-                            this->discovery_.bulbs[index].light_id = id;
-                            this->discovery_.bulbs[index].claimed = 1;
-                            if (!this->save_discovery_())
+                            auto candidate = this->discovery_;
+                            if (index == candidate.count) candidate.count++;
+                            candidate.bulbs[index] = {};
+                            candidate.bulbs[index].light_id = id;
+                            candidate.bulbs[index].claimed = 1;
+                            if (!this->save_owner_discovery_(candidate))
                             {
-                                this->discovery_ = previous;
                                 this->import_listening_ = false;
                                 this->report_pairing_("storage_error", true);
                                 continue;

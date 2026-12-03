@@ -48,3 +48,11 @@ button:
     on_press:
       - fastcon.set_mesh_key:
           mesh_key: "31323334"
+  - platform: template
+    name: Pair next bulb
+    on_press:
+      - fastcon.pair_next_bulb
+  - platform: template
+    name: Retry pending
+    on_press:
+      - fastcon.retry_pending

@@ -145,6 +145,26 @@ class DiscoveryConfigTest(unittest.TestCase):
         config["light"][0]["light_id"] = config["light"][0].pop("slot")
         self.validate(config, False, "linked requires a discovery slot")
 
+    def test_pairing_action_defaults(self):
+        config = copy.deepcopy(BASE)
+        self.validate(config, True, "fastcon.pair_next_bulb")
+
+    def test_pairing_action_controller_id(self):
+        config = copy.deepcopy(BASE)
+        config["fastcon"]["id"] = "my_bridge"
+        for entry in config["light"]:
+            entry["controller_id"] = "my_bridge"
+        for button in config["button"][1:]:
+            action = button["on_press"][0]
+            button["on_press"][0] = {action: {"id": "my_bridge"}}
+        self.validate(config, True)
+
+    def test_pairing_action_rejects_unknown_options(self):
+        for action in ("fastcon.pair_next_bulb", "fastcon.retry_pending"):
+            config = copy.deepcopy(BASE)
+            config["button"][1]["on_press"] = [{action: {"mesh_key": "31323334"}}]
+            self.validate(config, False)
+
     def test_action_key_is_validated(self):
         for key in ("1234567g", "-1234567", "+1234567", "123_5678"):
             with self.subTest(key=key):

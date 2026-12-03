@@ -130,9 +130,23 @@ static void round(TestController &controller, esp32_ble_tracker::ESP32BLETracker
 static void prepare(TestController &controller, esp32_ble_tracker::ESP32BLETracker &tracker, uint8_t max = 4,
                     uint32_t timeout = 30)
 {
+    // Legacy factory-round fixtures explicitly exercise the reset state machine.
+    // Production boot is now passive; pair_boot() below tests that entry path.
+    DiscoveryRecord fixture{};
+    const bool stored = global_preferences->make_preference<DiscoveryRecord>(1, true).load(&fixture);
     controller.set_preference_key(1);
     controller.set_discovery(&tracker, max, timeout);
     controller.setup();
+    if (!stored)
+        controller.clear_pairing();
+    else if (fixture.phase == DiscoveryPhase::FACTORY)
+    {
+        // Inject the legacy reset phase, not a claim that reboot authorizes it.
+        controller.discovery_.phase = DiscoveryPhase::FACTORY;
+        controller.discovery_stopped_ = false;
+        controller.discovery_io_ = TestController::DiscoveryIO::SEND;
+        assert(controller.save_discovery_());
+    }
 }
 
 static std::vector<uint8_t> decode_control(const std::vector<uint8_t> &packet);
@@ -2668,9 +2682,276 @@ static void test_control_without_provisioning()
     }
 }
 
+
+// Optional API detection keeps these regressions runnable against the pre-feature
+// source, without a production shim. Missing actions fail assertions, not compilation.
+template<class T> static auto pair_next(T &c, int = 0) -> decltype(c.pair_next_bulb(), void()) { c.pair_next_bulb(); }
+[[maybe_unused]] static void pair_next(FastconController &) { assert(false && "Pair next bulb action missing"); }
+template<class T> static auto retry_pair(T &c, int = 0) -> decltype(c.retry_pending(), void()) { c.retry_pending(); }
+[[maybe_unused]] static void retry_pair(FastconController &) { assert(false && "Retry pending action missing"); }
+template<class T> static auto pair_state(T &c, int = 0) -> decltype(c.pairing_state()) { return c.pairing_state(); }
+[[maybe_unused]] static std::string pair_state(FastconController &) { return "missing"; }
+template<class T> static auto pair_candidates(T &c, int = 0) -> decltype(c.pairing_candidate_count()) { return c.pairing_candidate_count(); }
+[[maybe_unused]] static unsigned pair_candidates(FastconController &) { return 0; }
+
+static std::vector<uint8_t> pair_identity(uint8_t n)
+{
+    return {0x4e, 1, 2, 3, n, 2, 3, 4, 5, 6, 0x2a, 0xa8, 0x5e, 0x36, 0x7b, 0xc4};
+}
+static DiscoveryRecord pair_mesh(unsigned claimed, bool pending = false)
+{
+    test_preferences.clear(); test_advertisements.clear();
+    DiscoveryRecord r{};
+    r.key = app_mesh_key(1234); r.key_known = claimed != 0;
+    r.phase = pending ? DiscoveryPhase::FACTORY : DiscoveryPhase::DONE;
+    r.count = claimed + pending;
+    for (unsigned i = 0; i < r.count; i++) {
+        r.bulbs[i].claimed = i < claimed;
+        r.bulbs[i].light_id = i + 1;
+        r.bulbs[i].did = {static_cast<uint8_t>(i + 1), 2, 3, 4, 5, 6};
+        r.bulbs[i].mac = 42; // deliberately shared
+    }
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&r));
+    return r;
+}
+static void pair_boot(TestController &c, esp32_ble_tracker::ESP32BLETracker &t)
+{
+    c.set_preference_key(1); c.set_discovery(&t, 4, 30); c.setup();
+}
+static void pair_tick(TestController &c, esp32_ble_tracker::ESP32BLETracker &t, uint32_t ms,
+                      const std::vector<std::vector<uint8_t>> &frames = {})
+{
+    const uint32_t start = test_now;
+    while (test_now - start < ms) {
+        test_now += 10; c.loop(); t.tick(c);
+        if (t.scanning) for (const auto &f : frames) receive(c, f, 42);
+    }
+}
+static std::vector<uint8_t> pair_body(const std::vector<uint8_t> &ad)
+{
+    std::vector<uint8_t> rf(15, 0);
+    rf.insert(rf.end(), ad.begin() + 7, ad.end());
+    WhiteningContext ctx; whitening_init(0x25, ctx); whitening_encode(rf, ctx);
+    std::vector<uint8_t> body(rf.begin() + 21, rf.begin() + 37);
+    for (unsigned i = 0; i < 4; i++) body[i] ^= DEFAULT_ENCRYPT_KEY[i];
+    const auto key = ((body[0] >> 4) & 7) == 2 ? DEFAULT_ENCRYPT_KEY : app_mesh_key(1234);
+    for (unsigned i = 4; i < 16; i++) body[i] ^= key[(i - 4) & 3];
+    return body;
+}
+static unsigned pair_writes()
+{
+    unsigned n = 0;
+    for (const auto &ad : test_advertisements) n += ((pair_body(ad)[0] >> 4) & 7) == 2;
+    return n;
+}
+static void pair_stable(const DiscoveryRecord &old, const TestController &c)
+{
+    assert(c.discovery_.key == old.key && c.mesh_key_ == old.key);
+    for (unsigned i = 0; i < old.count; i++)
+        assert(std::memcmp(&old.bulbs[i], &c.discovery_.bulbs[i], sizeof(DiscoveredBulb)) == 0);
+}
+static void test_pair_quiet_boot()
+{
+    test_preferences.clear(); test_advertisements.clear();
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    pair_boot(c, t); pair_tick(c, t, 60000);
+    assert(test_advertisements.empty() && t.starts == 0 && c.is_queue_empty());
+    assert(pair_state(c) == "idle");
+}
+static void test_pair_shared_mac()
+{
+    const auto old = pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    assert(pair_candidates(c) == 2 && pair_writes() == 0);
+    pair_next(c); pair_tick(c,t,1000);
+    assert(pair_state(c) == "ambiguous" && c.warning && pair_writes() == 0);
+    assert(c.discovery_.count == 1); pair_stable(old,c);
+}
+static void pair_stage(TestController &c, esp32_ble_tracker::ESP32BLETracker &t)
+{
+    pair_next(c); pair_tick(c,t,1500,{pair_identity(4)});
+    assert(pair_candidates(c) == 1 && pair_writes() == 0);
+    pair_next(c); // owner confirms the sole staged DID, not the advertiser MAC
+}
+static void test_pair_fourth()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    FastconLight fourth(0); fourth.set_slot(4); fourth.set_controller(&c); c.register_light(&fourth);
+    light::LightState fourth_state; fourth_state.output = &fourth; fourth.setup_state(&fourth_state);
+    pair_boot(c,t); pair_stage(c,t);
+    DiscoveryRecord saved{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.count == 4 && saved.bulbs[3].light_id == 4 && !saved.bulbs[3].claimed);
+    assert(saved.key == old.key && saved.bulbs[3].did[0] == 4 && pair_writes() == 0);
+    pair_tick(c,t,2500,{pair_identity(4)});
+    assert(pair_writes() > 0);
+    for (const auto &ad : test_advertisements) {
+        const auto body = pair_body(ad);
+        if (((body[0] >> 4) & 7) != 2) continue;
+        assert(std::equal(body.begin()+4,body.begin()+10,saved.bulbs[3].did.begin()));
+        assert(body[10] == 4 && body[11] == 1 && std::equal(body.begin()+12,body.end(),old.key.begin()));
+    }
+    // Shared MAC with another numbered bulb must not confirm or repair this DID.
+    pair_tick(c,t,500,{heartbeat(old.key,1)});
+    assert(!c.discovery_.bulbs[3].claimed);
+    pair_tick(c,t,1500,{heartbeat(old.key,4)});
+    assert(pair_state(c) == "success" && fourth.get_light_id() == 4 && c.ready());
+    pair_stable(old,c);
+    pair_tick(c,t,1000);
+    receive(c,state_heartbeat(old.key,4,0xbf));
+    assert(fourth_state.current_values.is_on() && fourth_state.current_values.get_brightness() < 1.0f);
+    assert(c.is_queue_empty()); // passive telemetry never writes back
+    const auto ads = test_advertisements.size();
+    assert(c.queueCommand(4,c.single_control(4,{0x80})));
+    pair_tick(c,t,1000); assert(test_advertisements.size() == ads + 1);
+}
+static void test_pair_repeated()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,1000,{pair_identity(2)}); pair_tick(c,t,500);
+    assert(pair_state(c) == "already_claimed" && c.warning && pair_writes() == 0);
+    assert(c.discovery_.count == 3); pair_stable(old,c);
+}
+static void test_pair_full()
+{
+    const auto old = pair_mesh(4);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,1500,{pair_identity(5)});
+    assert(pair_state(c) == "full" && c.warning && test_advertisements.empty());
+    assert(c.discovery_.count == 4); pair_stable(old,c);
+}
+static void test_pair_lost()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t); pair_stage(c,t);
+    pair_tick(c,t,35000,{pair_identity(4)});
+    assert(pair_state(c) == "timeout_pending" && c.warning && c.ready());
+    assert(pair_writes() > 0 && pair_writes() <= 3);
+    const auto n = pair_writes();
+    pair_tick(c,t,35000,{pair_identity(4)}); assert(pair_writes() == n);
+    DiscoveryRecord saved{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.count == 4 && saved.key == old.key && saved.bulbs[3].did[0] == 4 && saved.bulbs[3].light_id == 4 && !saved.bulbs[3].claimed);
+    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > n);
+    pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
+    pair_stable(old,c);
+}
+static void test_pair_reboot()
+{
+    const auto old = pair_mesh(3,true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t); pair_tick(c,t,60000,{pair_identity(4)});
+    assert(test_advertisements.empty() && c.ready() && pair_state(c) == "pending_retry");
+    pair_stable(old,c);
+    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > 0);
+    pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
+}
+static void test_pair_timeout()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,35000,{pair_identity(4)});
+    assert(pair_state(c) == "timeout_pending" && c.warning && c.ready() && pair_writes() == 0);
+    assert(c.discovery_.count == 4); pair_stable(old,c);
+    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > 0);
+    pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
+}
+static void test_pair_ambiguity()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,35000,{pair_identity(4),pair_identity(5)});
+    assert(pair_candidates(c) == 2 && pair_state(c) == "ambiguous" && c.warning && c.ready());
+    assert(pair_writes() == 0 && c.discovery_.count == 3); pair_stable(old,c);
+}
+static void test_pair_interlock()
+{
+    pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+    pair_next(c); retry_pair(c); pair_tick(c,t,35000);
+    assert(pair_state(c) == "radio_unknown" && c.warning && test_advertisements.empty() && t.starts == 0);
+}
+static void test_pair_cancel_storage()
+{
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t); pair_stage(c,t);
+    pair_next(c); // a third press cancels an already-confirmed session
+    pair_tick(c,t,35000); assert(pair_state(c) == "cancelled_pending" && pair_writes() == 0);
+    assert(c.discovery_.count == 4); pair_stable(old,c);
+    retry_pair(c); test_storage_ok = false; pair_tick(c,t,4000,{pair_identity(4)}); test_storage_ok = true;
+    assert(pair_writes() == 0 && pair_state(c) == "storage_error");
+}
+
+
+static void test_pair_silence()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c);
+    auto ineligible = pair_identity(4); ineligible[12] ^= 1;
+    pair_tick(c,t,35000,{ineligible});
+    assert(pair_state(c) == "no_eligible_identity" && c.warning && pair_writes() == 0);
+    assert(c.discovery_.count == 0 && test_advertisements.size() <= 12);
+    const auto ads = test_advertisements.size(); const auto scans = t.starts;
+    pair_tick(c,t,35000); assert(test_advertisements.size() == ads && t.starts == scans);
+}
+static void test_pair_radio_late()
+{
+    pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t); pair_stage(c,t);
+    c.auto_stop_completion = false;
+    pair_tick(c,t,15000,{pair_identity(4)});
+    assert(c.adv_state_ == TestController::AdvertiseState::RADIO_UNKNOWN);
+    pair_tick(c,t,1000);
+    assert(pair_state(c) == "radio_unknown" && c.warning && c.discovery_.count == 4);
+    const auto n = test_advertisements.size(); const auto scans = t.starts;
+    pair_tick(c,t,35000); assert(test_advertisements.size() == n && t.starts == scans);
+    esp_ble_gap_cb_param_t stop{};
+    c.gap_event_handler(ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT,&stop); c.auto_stop_completion = true;
+    pair_tick(c,t,15000,{pair_identity(4)}); assert(test_advertisements.size() == n);
+    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(test_advertisements.size() > n);
+}
+static void test_pair_disabled_wrap()
+{
+    pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    test_now = UINT32_MAX - 10000;
+    pair_next(c); esp32_ble::test_ble.active = false;
+    pair_tick(c,t,35000); esp32_ble::test_ble.active = true;
+    assert(pair_state(c) == "no_eligible_identity" && c.warning && test_advertisements.empty());
+    pair_tick(c,t,1000); assert(c.ready());
+}
+static void test_pair_pending_dedup()
+{
+    const auto old = pair_mesh(3,true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); assert(pair_state(c) == "pending_retry");
+    pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_writes() == 0);
+    retry_pair(c); pair_tick(c,t,3000,{pair_identity(4),pair_identity(4)});
+    assert(c.discovery_.count == 4 && pair_writes() > 0); pair_stable(old,c);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1) {
+        test_pair_silence();
+        test_pair_radio_late();
+        test_pair_disabled_wrap();
+        test_pair_pending_dedup();
+        test_pair_quiet_boot();
+        test_pair_shared_mac();
+        test_pair_fourth();
+        test_pair_repeated();
+        test_pair_full();
+        test_pair_lost();
+        test_pair_reboot();
+        test_pair_timeout();
+        test_pair_ambiguity();
+        test_pair_interlock();
+        test_pair_cancel_storage();
         test_timeout_without_recovery();
         test_timeout_discards_queued_provisioning();
         test_timeout_keeps_claimed_telemetry();
@@ -2684,6 +2965,21 @@ int main(int argc, char **argv)
     }
     if (argc > 1) {
         const std::string which(argv[1]);
+        if (which == "pair-silence") { test_pair_silence(); return 0; }
+        if (which == "pair-radio-late") { test_pair_radio_late(); return 0; }
+        if (which == "pair-disabled-wrap") { test_pair_disabled_wrap(); return 0; }
+        if (which == "pair-pending-dedup") { test_pair_pending_dedup(); return 0; }
+        if (which == "pair-quiet-boot") { test_pair_quiet_boot(); return 0; }
+        if (which == "pair-shared-mac") { test_pair_shared_mac(); return 0; }
+        if (which == "pair-fourth") { test_pair_fourth(); return 0; }
+        if (which == "pair-repeated") { test_pair_repeated(); return 0; }
+        if (which == "pair-full") { test_pair_full(); return 0; }
+        if (which == "pair-lost") { test_pair_lost(); return 0; }
+        if (which == "pair-reboot") { test_pair_reboot(); return 0; }
+        if (which == "pair-timeout") { test_pair_timeout(); return 0; }
+        if (which == "pair-ambiguity") { test_pair_ambiguity(); return 0; }
+        if (which == "pair-interlock") { test_pair_interlock(); return 0; }
+        if (which == "pair-cancel-storage") { test_pair_cancel_storage(); return 0; }
         if (which == "timeout-idle") { test_timeout_without_recovery(); return 0; }
         if (which == "timeout-queued") { test_timeout_discards_queued_provisioning(); return 0; }
         if (which == "timeout-telemetry") { test_timeout_keeps_claimed_telemetry(); return 0; }

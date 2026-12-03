@@ -65,6 +65,13 @@ namespace esphome
                 }
                 key[i / 2] = (key[i / 2] << 4) | digit;
             }
+#ifdef USE_FASTCON_DISCOVERY
+            if (this->pairing_active_)
+            {
+                ESP_LOGW(TAG, "Cancel pair-next before replacing the mesh key");
+                return false;
+            }
+#endif
             const auto previous = this->discovery_;
             this->discovery_.key = key;
             this->discovery_.key_known = 1;
@@ -125,6 +132,264 @@ namespace esphome
         static constexpr uint32_t DISCOVERY_RETRY_MS = 10000;
         static constexpr uint8_t MAX_REPAIR_ATTEMPTS = 3; // per restored bulb, per boot
 
+        // Pair-next sessions deliberately reuse the factory codec and radio rounds,
+        // never the legacy MAC-based repair heuristic. Only an owner-confirmed DID
+        // and its reserved number can authorize SET_KEY.
+        void FastconController::report_pairing_(const char *state, bool warning)
+        {
+            this->pairing_state_ = state;
+            if (warning)
+            {
+                ESP_LOGW(TAG, "Pair next bulb: %s", state);
+                this->status_set_warning(state);
+            }
+            else
+            {
+                ESP_LOGI(TAG, "Pair next bulb: %s", state);
+                if (this->adv_state_ != AdvertiseState::RADIO_UNKNOWN)
+                    this->status_clear_warning();
+            }
+            if (this->pairing_sensor_ != nullptr)
+                this->pairing_sensor_->refresh();
+        }
+
+        bool FastconController::reserve_pairing_()
+        {
+            if (this->pairing_target_ < this->discovery_.count)
+                return this->save_discovery_();
+            if (this->pairing_candidates_.size() != 1 || this->discovery_.count >= this->max_lights_)
+                return false;
+            const uint8_t number = this->allocate_light_id_();
+            if (number == 0)
+                return false;
+            this->pairing_target_ = this->discovery_.count++;
+            auto &bulb = this->discovery_.bulbs[this->pairing_target_];
+            bulb = this->pairing_candidates_.front();
+            bulb.light_id = number;
+            // The complete pending DID/key/number reaches NVS before any radio write.
+            this->discovery_.phase = DiscoveryPhase::RETAINED;
+            return this->save_discovery_();
+        }
+
+        void FastconController::end_pairing_(const char *state, bool warning)
+        {
+            this->pairing_active_ = false;
+            this->pairing_confirmed_ = false;
+            this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
+            // Do not abort the normal advertising stop handshake or clear RADIO_UNKNOWN.
+            // Suppress receive during scan teardown; the idle path clears this flag.
+            if (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING)
+                this->restart_discovery_ = true;
+            else
+            {
+                this->restart_discovery_ = false;
+                this->discovery_io_ = DiscoveryIO::REST;
+                this->discovery_io_started_ = millis();
+            }
+            this->report_pairing_(state, warning);
+        }
+
+        void FastconController::expire_pairing_()
+        {
+            if (!this->pairing_confirmed_ && this->pairing_candidates_.size() > 1)
+                this->end_pairing_("ambiguous", true);
+            else if (!this->pairing_confirmed_ && this->pairing_candidates_.empty())
+                this->end_pairing_("no_eligible_identity", true);
+            else if (!this->reserve_pairing_())
+                this->end_pairing_("storage_error", true);
+            else
+                this->end_pairing_("timeout_pending", true);
+        }
+
+        bool FastconController::begin_pairing_()
+        {
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+            {
+                this->report_pairing_("radio_unknown", true);
+                return false;
+            }
+            // Clear Pairing and known-key enumeration are separate owner operations.
+            if (this->tracker_ == nullptr || this->discovery_.phase == DiscoveryPhase::FACTORY ||
+                this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+            {
+                this->report_pairing_("busy", true);
+                return false;
+            }
+            this->pairing_active_ = true;
+            this->pairing_confirmed_ = false;
+            this->pairing_started_ = millis();
+            this->pairing_round_ = 0;
+            this->pairing_wakes_ = 0;
+            this->pairing_writes_ = 0;
+            this->pairing_factory_seen_ = false;
+            this->pairing_target_ = 255;
+            this->pairing_candidates_.clear();
+            this->discovery_stopped_ = false;
+            this->discovery_failed_ = false;
+            this->failure_reported_ = false;
+            if (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING)
+                this->restart_discovery_ = true;
+            else
+            {
+                this->restart_discovery_ = false;
+                this->discovery_io_ = DiscoveryIO::SEND;
+            }
+            this->report_pairing_("searching", false);
+            return true;
+        }
+
+        void FastconController::pair_next_bulb()
+        {
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+            {
+                this->report_pairing_("radio_unknown", true);
+                return;
+            }
+            if (this->pairing_active_)
+            {
+                if (millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+                    return; // the next loop reports expiry; never authorize after the deadline
+                if (this->pairing_confirmed_)
+                    this->end_pairing_("cancelled_pending", true);
+                else if (this->pairing_candidates_.size() > 1)
+                    this->end_pairing_("ambiguous", true);
+                else if (this->pairing_candidates_.empty())
+                    this->end_pairing_("cancelled", true);
+                else if (!this->reserve_pairing_())
+                    this->end_pairing_("storage_error", true);
+                else
+                {
+                    this->pairing_confirmed_ = true;
+                    this->pairing_factory_seen_ = true;
+                    this->report_pairing_("pairing", false);
+                }
+                return;
+            }
+            if (this->tracker_ == nullptr || this->discovery_.phase == DiscoveryPhase::FACTORY ||
+                this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+            {
+                this->report_pairing_("busy", true);
+                return;
+            }
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (!this->discovery_.bulbs[i].claimed)
+                {
+                    this->report_pairing_("pending_retry", true);
+                    return;
+                }
+            if (this->discovery_.count >= this->max_lights_ || this->allocate_light_id_() == 0)
+            {
+                this->report_pairing_("full", true);
+                return;
+            }
+            this->begin_pairing_();
+        }
+
+        void FastconController::retry_pending()
+        {
+            if (this->pairing_active_)
+            {
+                this->report_pairing_("busy", true);
+                return;
+            }
+            uint8_t index = 255;
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (!this->discovery_.bulbs[i].claimed)
+                {
+                    index = i; // stable slot order; one pending target per explicit retry
+                    break;
+                }
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+            {
+                this->report_pairing_("radio_unknown", true);
+                return;
+            }
+            if (index == 255)
+            {
+                this->report_pairing_("no_pending", true);
+                return;
+            }
+            if (!this->begin_pairing_())
+                return;
+            this->pairing_target_ = index;
+            this->pairing_confirmed_ = true;
+            this->report_pairing_("retrying", false);
+        }
+
+        bool FastconController::parse_pairing_identity_(const std::array<uint8_t, 6> &did, uint64_t mac)
+        {
+            if (!this->pairing_active_)
+                return false;
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (this->discovery_.bulbs[i].did == did)
+                {
+                    if (this->discovery_.bulbs[i].claimed)
+                    {
+                        // No record or MAC changes, and certainly no re-keying.
+                        if (!this->pairing_confirmed_ && this->pairing_candidates_.empty())
+                            this->end_pairing_("already_claimed", true);
+                    }
+                    else if (this->pairing_target_ == i && this->pairing_confirmed_)
+                        this->pairing_factory_seen_ = true;
+                    else
+                        this->end_pairing_("pending_retry", true);
+                    return true;
+                }
+            // Once explicitly selected, unrelated identities cannot change the target.
+            if (this->pairing_confirmed_)
+                return true;
+            for (const auto &candidate : this->pairing_candidates_)
+                if (candidate.did == did)
+                    return true;
+            // Two distinct DIDs already prove ambiguity; bounded storage, never by MAC.
+            if (this->pairing_candidates_.size() < 2)
+            {
+                DiscoveredBulb candidate{};
+                candidate.did = did;
+                candidate.mac = mac;
+                this->pairing_candidates_.push_back(candidate);
+                this->report_pairing_(this->pairing_candidates_.size() == 1 ? "confirm_target" : "multiple_candidates", false);
+            }
+            return true;
+        }
+
+        void FastconController::send_pairing_round_()
+        {
+            // Total session: 30 s; at most 12 WAKEs and 3 DID-addressed SET_KEYs.
+            // Failed raw/start operations also have the transport's rejection cap.
+            const uint8_t round = this->pairing_round_++ % 3;
+            const bool target = this->pairing_confirmed_ && this->pairing_target_ < this->discovery_.count;
+            if (target && round == 1)
+            {
+                const auto &bulb = this->discovery_.bulbs[this->pairing_target_];
+                this->queue_discovery_(DISCOVERY_QUEUE_KEY, this->single_control(bulb.light_id, {0xff}));
+            }
+            else if (target && round == 2 && this->pairing_factory_seen_ && this->pairing_writes_ < PAIRING_MAX_WRITES)
+            {
+                // Recheck durability even on explicit retry or a previously failed save.
+                if (!this->save_discovery_())
+                {
+                    this->end_pairing_("storage_error", true);
+                    return;
+                }
+                const auto &bulb = this->discovery_.bulbs[this->pairing_target_];
+                std::vector<uint8_t> inner(bulb.did.begin(), bulb.did.end());
+                inner.push_back(bulb.light_id);
+                inner.push_back(1);
+                inner.insert(inner.end(), this->mesh_key_.begin(), this->mesh_key_.end());
+                this->pairing_writes_++;
+                this->discovery_adv_duration_ = std::max<uint16_t>(300, this->adv_duration_);
+                this->queue_discovery_(DISCOVERY_QUEUE_KEY,
+                    encode_discovery_command(2, this->discovery_sequence_, inner, DEFAULT_ENCRYPT_KEY, DEFAULT_ENCRYPT_KEY[3]));
+            }
+            else if (this->pairing_wakes_ < PAIRING_MAX_WAKES)
+            {
+                this->pairing_wakes_++;
+                this->discovery_adv_duration_ = std::max<uint16_t>(400, this->adv_duration_);
+                this->queue_discovery_(DISCOVERY_QUEUE_KEY,
+                    encode_discovery_command(0, this->discovery_sequence_, std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff));
+            }
+        }
         uint8_t FastconController::claimed_count_() const
         {
             uint8_t count = 0;
@@ -158,8 +423,22 @@ namespace esphome
                     this->discovery_failed_ = true;
             }
             if (this->discovery_.phase == DiscoveryPhase::RETAINED)
-                ESP_LOGW(TAG, "Legacy key recovery inactive; saved key, claimed and pending bulbs retained. "
-                              "No automatic key sweep. See README for retry options");
+                ESP_LOGW(TAG, "Provisioning inactive; saved key, claimed and pending bulbs retained. "
+                              "Use Pair next bulb or Retry pending; no automatic provisioning or key sweep");
+            // Boot is passive, including old partially adopted FACTORY checkpoints.
+            // Keep the v1 record byte layout; explicit Retry pending is the only resume.
+            if (this->discovery_.phase == DiscoveryPhase::FACTORY)
+            {
+                this->discovery_.phase = this->discovery_.count != 0 &&
+                    this->claimed_count_() == this->discovery_.count ? DiscoveryPhase::DONE : DiscoveryPhase::RETAINED;
+                if (!this->save_discovery_())
+                    this->discovery_failed_ = true;
+            }
+            this->discovery_io_ = DiscoveryIO::REST;
+            this->discovery_io_started_ = millis();
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (!this->discovery_.bulbs[i].claimed)
+                    this->report_pairing_("pending_retry", true);
             this->mesh_key_ = this->discovery_.key;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 this->restored_pending_[i] = !this->discovery_.bulbs[i].claimed;
@@ -170,6 +449,8 @@ namespace esphome
                 ESP_LOGI(TAG, "Factory scan: power-cycle unclaimed bulbs now (%us)", (unsigned) (this->scan_timeout_ms_ / 1000));
             if (this->discovery_.phase == DiscoveryPhase::FAILED)
                 this->finish_discovery_();
+            if (this->pairing_sensor_ != nullptr)
+                this->pairing_sensor_->refresh();
         }
 
         // Empties the pairing state (memory and preference) and re-enters discovery:
@@ -179,6 +460,11 @@ namespace esphome
         // key re-pairs only via a power-cycle in the factory window or a known-key import.
         void FastconController::clear_pairing()
         {
+            // The deliberate destructive reset is NOT a pair-next session.
+            if (this->pairing_active_)
+                this->end_pairing_("cancelled_pending", true);
+            this->pairing_candidates_.clear();
+            this->report_pairing_("idle", false);
             if (this->discovery_.runtime_override != 0)
             {
                 // The key comes from configuration, not discovery: keep it.
@@ -301,7 +587,9 @@ namespace esphome
         {
             if (this->tracker_ == nullptr)
                 return this->parse_state_device_(device);
-            if (this->is_self_device_(device))
+            if (this->pairing_active_ && millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+                this->expire_pairing_();
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->is_self_device_(device))
                 return false;
             if (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
                  this->discovery_.phase != DiscoveryPhase::DONE &&
@@ -315,6 +603,11 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
+                if (this->pairing_active_ && decode_factory_identity(frame, did))
+                {
+                    handled |= this->parse_pairing_identity_(did, device.address_uint64());
+                    continue;
+                }
                 if (this->discovery_.phase == DiscoveryPhase::FACTORY && decode_factory_identity(frame, did))
                 {
                     handled = true;
@@ -355,7 +648,21 @@ namespace esphome
                     for (auto *light : this->lights_)
                         if (light->get_light_id() == id)
                             light->adopt_radio_state(state);
-                if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+                if (this->pairing_active_)
+                {
+                    // Number + saved key identify the reserved target. A shared MAC
+                    // alone can NEVER confirm another DID or authorize a repair.
+                    if (this->pairing_confirmed_ && this->pairing_target_ < this->discovery_.count &&
+                        this->discovery_.bulbs[this->pairing_target_].light_id == id)
+                    {
+                        this->confirm_bulb_(this->pairing_target_);
+                        if (this->discovery_failed_)
+                            this->end_pairing_("storage_error", true);
+                        else
+                            this->end_pairing_("success", false);
+                    }
+                }
+                else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
                 {
                     // Any valid keyed heartbeat proves mesh membership, even if an
                     // explicit entity reserves the address or no slot can bind it.
@@ -397,6 +704,8 @@ namespace esphome
         {
             // Provisioning sends once per bounded round, independent of normal
             // repeat_count. Factory retries use later nonblocking rounds.
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return;
             std::lock_guard<std::mutex> lock(this->queue_mutex_);
             this->queue_.push_back(Command{target, data, 1, {}, ++next_generation_});
         }
@@ -406,6 +715,11 @@ namespace esphome
             this->discovery_adv_duration_ = this->adv_duration_;
             if (++this->discovery_sequence_ == 255)
                 this->discovery_sequence_ = 1;
+            if (this->pairing_active_)
+            {
+                this->send_pairing_round_();
+                return;
+            }
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
             {
                 // Alternate WAKE and one pending bulb; even max_queue_size: 1 works.
@@ -476,7 +790,7 @@ namespace esphome
                                      found ? DiscoveryPhase::DONE : DiscoveryPhase::FAILED;
             this->discovery_stopped_ = pending || !found;
             if (pending)
-                ESP_LOGW(TAG, "Factory keying partially confirmed; pending identities retained. Reboot to retry");
+                ESP_LOGW(TAG, "Factory keying partially confirmed; pending identities retained. Use Retry pending");
             if (!this->save_discovery_())
                 this->discovery_failed_ = true;
             if (found)
@@ -527,7 +841,7 @@ namespace esphome
             else if (this->discovery_.count != 0)
             {
                 // A lost confirmation must not discard a key already written to a bulb.
-                ESP_LOGW(TAG, "Factory keying unconfirmed; saved pending identities retained. Reboot to retry");
+                ESP_LOGW(TAG, "Factory keying unconfirmed; saved pending identities retained. Use Retry pending");
                 this->discovery_stopped_ = true;
             }
             else
@@ -538,6 +852,8 @@ namespace esphome
 
         void FastconController::finish_discovery_round_()
         {
+            if (this->pairing_active_)
+                return;
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
             {
                 if (this->claimed_count_() >= this->max_lights_ || millis() - this->discovery_started_ >= this->scan_timeout_ms_)
@@ -581,6 +897,13 @@ namespace esphome
 
         void FastconController::discovery_loop_(uint32_t now)
         {
+            if (this->pairing_active_)
+            {
+                if (now - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+                    this->expire_pairing_();
+                else if (this->discovery_failed_)
+                    this->end_pairing_("radio_error", true);
+            }
             if (!this->discovery_radio_ready_)
             {
                 this->discovery_radio_ready_ = true;
@@ -619,7 +942,7 @@ namespace esphome
                         this->discovery_retry_started_ = now;
                 }
             }
-            if ((this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED) &&
+            if (!this->pairing_active_ && (this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED) &&
                 !this->discovery_stopped_ && this->claimed_count_() > 0)
             {
                 // Inactive provisioning: briefly listen for saved bulb telemetry, then rest.
@@ -668,8 +991,8 @@ namespace esphome
                 }
                 return;
             }
-            if (this->discovery_stopped_ || this->discovery_.phase == DiscoveryPhase::DONE ||
-                this->discovery_.phase == DiscoveryPhase::FAILED || this->discovery_.phase == DiscoveryPhase::RETAINED)
+            if (!this->pairing_active_ && (this->discovery_stopped_ || this->discovery_.phase == DiscoveryPhase::DONE ||
+                this->discovery_.phase == DiscoveryPhase::FAILED || this->discovery_.phase == DiscoveryPhase::RETAINED))
             {
                 if (this->discovery_io_ == DiscoveryIO::SCAN)
                 {

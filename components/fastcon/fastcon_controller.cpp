@@ -67,8 +67,28 @@ namespace esphome
 #endif
             std::lock_guard<std::mutex> lock(queue_mutex_);
 
-            // Remove the old command and any pending repeats before appending the newer
-            // one: overlapping groups must transmit in surviving chronological order.
+            // Independent single-light fades replace in place: moving each update
+            // to the tail rebuilds configuration order and starves later lights.
+            // Any intervening group/scene is a chronological barrier, even with
+            // unknown membership. Never move a newer member write ahead of it.
+            uint8_t carried_rejections = 0;
+            const auto previous = std::find_if(queue_.begin(), queue_.end(),
+                                               [&](const Command &cmd) { return cmd.light_id == light_id_; });
+            if (previous != queue_.end() && light_id_ >= 1 && light_id_ <= 255)
+            {
+                carried_rejections = previous->start_rejections;
+                const bool group_after = std::any_of(std::next(previous), queue_.end(), [](const Command &cmd) {
+                    return (cmd.light_id >= GROUP_QUEUE_KEY && cmd.light_id < SET_GROUP_QUEUE_KEY) ||
+                           (cmd.light_id >= GROUP_ON_QUEUE_KEY && cmd.light_id < DISCOVERY_QUEUE_KEY);
+                });
+                if (!group_after)
+                {
+                    *previous = Command{light_id_, data, repeat_count_, std::move(on_sent), ++next_generation_,
+                                        carried_rejections, changes_color, member_light_ids};
+                    return true;
+                }
+            }
+            // Groups and ordering barriers retain the surviving chronological order.
             queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
                                         [&](const Command &cmd) { return cmd.light_id == light_id_; }),
                          queue_.end());
@@ -81,7 +101,7 @@ namespace esphome
             }
 
             queue_.push_back(Command{light_id_, data, repeat_count_, std::move(on_sent), ++next_generation_,
-                                     0, changes_color, member_light_ids});
+                                     carried_rejections, changes_color, member_light_ids});
             ESP_LOGV(TAG, "Command queued, queue size: %u", (unsigned) queue_.size());
             return true;
         }

@@ -215,9 +215,8 @@ namespace esphome
             uint8_t claimed_count_() const;
             void queue_discovery_(uint32_t target, const std::vector<uint8_t> &data);
 #endif
-            // One pending command per light. A newer command for the same light
-            // removes the older command (and any of its pending repeats) and is
-            // appended to the queue, so transmission order stays chronological.
+            // One pending command per light, replaced in place for fair fades.
+            // Groups/scenes are chronological barriers: replacements cannot pass them.
             struct Command
             {
                 uint32_t light_id;

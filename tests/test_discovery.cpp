@@ -451,6 +451,101 @@ static std::vector<std::vector<uint8_t>> drain_controls(TestController &controll
     return frames;
 }
 
+static void test_simultaneous_fade_fairness()
+{
+    for (uint8_t repeats : {1, 3})
+    {
+        TestController c;
+        c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+        c.set_repeat_count(repeats);
+        c.set_max_queue_size(3);
+        unsigned starts[4] = {};
+        std::array<uint8_t, 4> newest{};
+        for (int tick = 0; tick < 1000; ++tick)
+        {
+            // Simultaneous ESPHome fades write in configuration order every loop.
+            for (uint8_t id : {1, 2, 3})
+            {
+                newest[id] = 0x80 | (1 + (tick + id) % 127);
+                assert(c.queueCommand(id, c.single_control(id, {newest[id]})));
+            }
+            const auto before = test_start_advertise_calls;
+            test_now += 10;
+            c.loop();
+            if (test_start_advertise_calls != before)
+            {
+                const auto &ad = test_advertisements.back();
+                const auto frame = decode_control({ad.begin() + 7, ad.end()});
+                assert(frame[1] >= 1 && frame[1] <= 3);
+                assert(frame[2] == newest[frame[1]] && "only the newest per-light brightness may start");
+                esp_ble_gap_cb_param_t started{};
+                c.gap_event_handler(ESP_GAP_BLE_ADV_START_COMPLETE_EVT, &started);
+                ++starts[frame[1]];
+            }
+        }
+        std::cout << "Concurrent fade starts (repeat " << unsigned(repeats) << "): "
+                  << starts[1] << '/' << starts[2] << '/' << starts[3] << std::endl;
+        for (uint8_t id : {1, 2, 3})
+            assert(starts[id] >= 20 && "each concurrent fade must repeatedly transmit, not starve");
+        const auto frames = drain_controls(c);
+        for (const auto &frame : frames)
+            assert(frame[2] == newest[frame[1]] && "no stale pending repeat after the fade ends");
+        assert(c.is_queue_empty());
+    }
+}
+
+static void test_fade_rejection_budget_fairness()
+{
+    TestController c;
+    c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+    test_start_advertise_result = 1;
+    unsigned attempts[4] = {};
+    unsigned first_light2_budget = 0;
+    for (int tick = 0; tick < 800; ++tick)
+    {
+        for (uint8_t id : {1, 2, 3})
+            c.queueCommand(id, c.single_control(id, {0xff}));
+        const auto before = test_start_advertise_calls;
+        c.loop();
+        if (test_start_advertise_calls != before)
+        {
+            const auto &ad = test_advertisements.back();
+            const auto frame = decode_control({ad.begin() + 7, ad.end()});
+            if (frame[1] == 2 && attempts[2] == 0)
+                first_light2_budget = attempts[1];
+            ++attempts[frame[1]];
+        }
+        test_now += 10;
+    }
+    test_start_advertise_result = ESP_OK;
+    assert(attempts[2] > 0 && attempts[3] > 0 && "rejected fades must not starve other lights");
+    // New writes AFTER a drop legitimately get a new budget; don't cap total attempts.
+    assert(first_light2_budget == 3 && "FAIRNESS: light 1 must exhaust its budget before light 2's first attempt");
+}
+
+static void test_single_replacement_group_barrier()
+{
+    // Unknown membership is not evidence of independence. A replacement must
+    // not jump backward across an intervening broadcast, including scene ON.
+    for (uint8_t repeats : {1, 3})
+        for (uint8_t group : {0, 2})
+            for (bool scene : {false, true})
+            {
+                TestController c;
+                c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+                c.set_repeat_count(repeats);
+                c.queueCommand(1, c.single_control(1, {0xff}));
+                if (scene) assert(c.send_group_scene(group, false, 50, {1, 2}));
+                else assert(c.send_group(group, {0x00}, {}));
+                c.queueCommand(1, c.single_control(1, {0x81}));
+                const auto frames = drain_controls(c);
+                assert(frames.size() == (scene ? 3u : 2u) * repeats);
+                assert((frames[0][0] & 0x0f) == 3 && frames[0][3] == group);
+                assert(frames[scene ? 2 : 1][1] == 1 && frames[scene ? 2 : 1][2] == 0x81);
+                assert(frames.back()[1] == 1 && frames.back()[2] == 0x81);
+            }
+}
+
 static void test_group_replacement_order()
 {
     TestController controller;
@@ -2269,6 +2364,9 @@ int main(int argc, char **argv)
         else if (which == "missing") test_stop_missing_completion();
         else if (which == "immediate") test_stop_immediate_failure();
         else if (which == "cap") test_stop_attempt_cap();
+        else if (which == "fade-fairness") test_simultaneous_fade_fairness();
+        else if (which == "fade-budget") test_fade_rejection_budget_fairness();
+        else if (which == "fade-group-order") test_single_replacement_group_barrier();
         else if (which == "wake-heartbeat") test_recovery_wake_heartbeat_enumerates();
         else if (which == "rejected-key-retry") test_rejected_key_preserves_factory_retry();
         else if (which == "exit-state-off") test_discovery_exit_no_control_frames();
@@ -2321,6 +2419,9 @@ int main(int argc, char **argv)
     test_failed_command_capacity();
     test_failed_group_newer_member_single();
     test_scan_defers_control();
+    test_simultaneous_fade_fairness();
+    test_fade_rejection_budget_fairness();
+    test_single_replacement_group_barrier();
     test_group_replacement_order();
     test_numbered_group_replacement_order();
     test_replaced_repeats_and_single_light();

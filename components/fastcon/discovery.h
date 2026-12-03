@@ -20,6 +20,8 @@ namespace esphome
         struct DiscoveredBulb
         {
             uint8_t light_id{0};
+            // v1 byte retained: 0=pending, 1=independent/legacy, 2=MANUAL.
+            // Old firmware treats any nonzero value as claimed; no layout/version change.
             uint8_t claimed{0};
             std::array<uint8_t, 6> did{}; // identity bytes, in the bulb's wire order
             uint64_t mac{0};

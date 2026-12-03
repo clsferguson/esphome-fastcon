@@ -88,7 +88,7 @@ static std::vector<uint8_t> state_heartbeat(const std::array<uint8_t, 4> &key, u
                                              bool safe_key_from_mesh = false)
 {
     const uint8_t safe_key = safe_key_from_mesh ? key[3] : id;
-    std::vector<uint8_t> frame{0x50, 1, safe_key, 0, 0x22, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> frame{0x30, 1, safe_key, 0, 0x34, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint8_t checksum = 0;
     for (size_t i = 0; i < frame.size(); i++) if (i != 3) checksum += frame[i];
     frame[3] = checksum;
@@ -1740,7 +1740,7 @@ static void test_on_air_state()
     controller.tracker_ = &tracker;
     controller.mesh_key_ = {0x31, 0x32, 0x33, 0x34};
     controller.discovery_.phase = DiscoveryPhase::DONE;
-    const auto frame = encode_discovery_command(5, 1, {0x22, 2, 0xff, 0, 0, 0, 0, 0}, controller.mesh_key_, controller.mesh_key_[3]);
+    const auto frame = encode_discovery_command(3, 1, {0x34, 2, 0xff, 0, 0, 0, 0, 0}, controller.mesh_key_, controller.mesh_key_[3]);
     esp32_ble_tracker::ESPBTDevice device;
     device.mac = 0x112233445566;
     device.manufacturers.push_back({{0xfff0}, frame});
@@ -1748,7 +1748,7 @@ static void test_on_air_state()
     assert(state.current_values.is_on() && state.current_values.get_brightness() == 1.0f);
     bulb.write_state(&state);
     assert(controller.is_queue_empty());
-    device.manufacturers[0].data = encode_discovery_command(5, 2, {0x22, 2, 0xbf, 0, 0, 0, 0, 0}, controller.mesh_key_, controller.mesh_key_[3]);
+    device.manufacturers[0].data = encode_discovery_command(3, 2, {0x34, 2, 0xbf, 0, 0, 0, 0, 0}, controller.mesh_key_, controller.mesh_key_[3]);
     assert(controller.parse_device(device));
     assert(state.current_values.get_brightness() < 1.0f);
     bulb.write_state(&state);
@@ -3114,8 +3114,114 @@ static void test_retry_active_busy()
     assert(pair_state(pairing) == "success"); pair_stable(claimed,pairing);
 }
 
+
+// Synthetic independent status; no hardware capture of type 3/opcode 4 exists yet.
+static std::vector<uint8_t> independent_status(const std::array<uint8_t, 4> &key, uint8_t id, uint8_t state)
+{
+    return encode_discovery_command(3, 7, {0x34, id, state}, key, key[3]);
+}
+static void test_relay_exclusion(unsigned mode)
+{
+    const auto saved = pair_mesh(0, true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconLight bulb(1); light::LightState state;
+    state.output = &bulb; bulb.setup_state(&state); bulb.set_controller(&c); c.register_light(&bulb);
+    if (mode == 1) { state.current_values.set_state(true); state.remote_values = state.current_values; }
+    const std::vector<uint8_t> data = mode == 2 ? std::vector<uint8_t>{0xff, 1, 2, 3, 0, 0} :
+                                                std::vector<uint8_t>{static_cast<uint8_t>(mode == 1 ? 0 : 0xff)};
+    const auto relay = c.single_control(1,data); // actual outbound codec, preserved byte-for-byte
+    c.discovery_.phase = DiscoveryPhase::FACTORY;
+    c.discovery_io_ = TestController::DiscoveryIO::SCAN;
+    for (unsigned n = 0; n < 3; n++) {
+        test_now += n == 2 ? 900000 : 10;
+        receive(c,relay,0x112233445566); // different sender, including placeholder SoC MAC suffix
+        assert(!c.discovery_.bulbs[0].claimed && !c.mesh_key_confirmed_);
+        assert(state.current_values.is_on() == (mode == 1));
+    }
+    c.discovery_.phase = DiscoveryPhase::ENUMERATE;
+    receive(c,relay,0x112233445566);
+    assert(!c.mesh_key_confirmed_); // cannot confirm a candidate key either
+    // Reboot: no recent-frame cache, and a delayed relay still cannot prove ownership.
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    reboot.discovery_.phase = DiscoveryPhase::FACTORY; reboot.discovery_io_ = TestController::DiscoveryIO::SCAN;
+    FastconLight rb(1); light::LightState rs; rs.output=&rb; rb.setup_state(&rs); rb.set_controller(&reboot);
+    reboot.register_light(&rb); rs.current_values.set_state(mode == 1);
+    receive(reboot,relay,0x112233445566);
+    assert(!reboot.discovery_.bulbs[0].claimed && !reboot.mesh_key_confirmed_);
+    assert(rs.current_values.is_on() == (mode == 1));
+    assert(reboot.discovery_.key == saved.key);
+}
+static void test_independent_confirmation()
+{
+    const auto saved = pair_mesh(0,true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconLight bulb(1); light::LightState state; state.output=&bulb; bulb.setup_state(&state);
+    bulb.set_controller(&c); c.register_light(&bulb);
+    c.discovery_.phase=DiscoveryPhase::FACTORY; c.discovery_io_=TestController::DiscoveryIO::SCAN;
+    receive(c,independent_status(saved.key,2,0xff));
+    assert(!c.discovery_.bulbs[0].claimed && !state.current_values.is_on());
+    receive(c,independent_status(app_mesh_key(1235),1,0xff));
+    assert(!c.discovery_.bulbs[0].claimed && !state.current_values.is_on());
+    // Fixed synthetic golden body, independently checksum/XOR constructed.
+    const std::vector<uint8_t> golden{0x6e,0x31,0x4f,0x9b,0x05,0x33,0x8c,0x34,
+                                      0x31,0x32,0x33,0x34,0x31,0x32,0x33,0x34};
+    uint8_t id=0, value=0;
+    assert(decode_heartbeat_state(golden,saved.key,id,value) && id==1 && value==0xbf);
+    // Forwarded type 3 is deliberately not accepted either.
+    auto forwarded=golden; forwarded[0]^=0x80; forwarded[3]^=0x80;
+    receive(c,forwarded);
+    assert(!c.discovery_.bulbs[0].claimed);
+    receive(c,golden);
+    assert(c.discovery_.bulbs[0].claimed && c.mesh_key_confirmed_);
+    assert(state.current_values.is_on() && state.current_values.get_brightness() < 1.0f);
+    assert(c.is_queue_empty());
+}
+static void test_checksum_not_ownership()
+{
+    pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.discovery_.phase=DiscoveryPhase::FACTORY; c.discovery_io_=TestController::DiscoveryIO::SCAN;
+    // Even non-forwarded type-5 is CONTROL, not an independently verified report.
+    std::vector<uint8_t> frame{0x50,1,c.mesh_key_[3],0,0x22,1,0xff,0,0,0,0,0,0,0,0,0};
+    uint8_t sum=0; for (auto b:frame) sum+=b; frame[3]=sum;
+    for (size_t i=0;i<frame.size();i++) frame[i]^=i<4?DEFAULT_ENCRYPT_KEY[i]:c.mesh_key_[(i-4)&3];
+    for (unsigned n=0;n<5;n++) receive(c,frame,42);
+    assert(!c.discovery_.bulbs[0].claimed && !c.mesh_key_confirmed_);
+}
+
+
+template<class T> static auto manual_confirmation(T &c, uint8_t id, int = 0)
+    -> decltype(c.confirm_manual_bulb(id)) { return c.confirm_manual_bulb(id); }
+[[maybe_unused]] static bool manual_confirmation(FastconController &, uint8_t) { return false; }
+static void test_manual_confirmation()
+{
+    const auto saved=pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(!manual_confirmation(c,2));
+    test_storage_ok=false; assert(!manual_confirmation(c,1)); test_storage_ok=true;
+    assert(c.discovery_.bulbs[0].claimed==0 && c.discovery_.key_known==saved.key_known);
+    c.discovery_failed_=false;
+    assert(manual_confirmation(c,1));
+    assert(c.discovery_.bulbs[0].claimed==2 && !c.mesh_key_confirmed_);
+    FastconMacSensor sensor; sensor.set_controller(&c); sensor.refresh();
+    assert(sensor.state.find("manual")!=std::string::npos);
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    assert(reboot.discovery_.bulbs[0].claimed==2 && reboot.discovery_.key==saved.key);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1) {
+        const std::string test(argv[1]);
+        if (test == "manual-confirmation") { test_manual_confirmation(); return 0; }
+        if (test == "relay-on") { test_relay_exclusion(0); return 0; }
+        if (test == "relay-off") { test_relay_exclusion(1); return 0; }
+        if (test == "relay-color") { test_relay_exclusion(2); return 0; }
+        if (test == "independent-confirmation") { test_independent_confirmation(); return 0; }
+        if (test == "checksum-not-ownership") { test_checksum_not_ownership(); return 0; }
+    } else {
+        test_manual_confirmation();
+        test_relay_exclusion(0); test_relay_exclusion(1); test_relay_exclusion(2);
+        test_independent_confirmation(); test_checksum_not_ownership();
+    }
     if (argc == 1) {
         test_stopped_factory_probe();
         test_retry_stopped_factory_empty();

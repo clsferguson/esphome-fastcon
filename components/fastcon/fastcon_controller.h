@@ -48,6 +48,7 @@ namespace esphome
             void clear_pairing();
             void pair_next_bulb();
             void retry_pending();
+            bool confirm_manual_bulb(uint8_t light_id);
             const std::string &pairing_state() const { return pairing_state_; }
             size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
             const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
@@ -238,7 +239,7 @@ namespace esphome
             void finish_factory_phase_();
             void finish_discovery_();
             void bind_slots_();
-            void confirm_bulb_(uint8_t index);
+            void confirm_bulb_(uint8_t index, uint8_t confirmation = 1);
             uint8_t allocate_light_id_() const;
             uint8_t claimed_count_() const;
             void queue_discovery_(uint32_t target, const std::vector<uint8_t> &data);

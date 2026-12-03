@@ -1,10 +1,12 @@
 # ESPHome Fastcon BLE Light Component
 
-[![Compile](https://github.com/dennispg/esphome-fastcon/actions/workflows/compile.yml/badge.svg)](https://github.com/dennispg/esphome-fastcon/actions/workflows/compile.yml)
+[![Compile](https://github.com/clsferguson/esphome-fastcon/actions/workflows/compile.yml/badge.svg)](https://github.com/clsferguson/esphome-fastcon/actions/workflows/compile.yml)
 
 This is a custom component for ESPHome that allows you to control Broadlink Fastcon BLE lights, also known as brMesh. It should work with any light that can be controlled by brMesh or Broadlink BLE mobile apps.
 
 Be warned - there is also a brLight app, which might look like brMesh, but the protocol is different.
+
+This repository is a fork of [dennispg/esphome-fastcon](https://github.com/dennispg/esphome-fastcon). Upstream releases contain the basic control features; this fork adds [Auto-Discovery](#auto-discovery), which pairs, re-keys and imports bulbs without the phone app.
 
 ## Requirements
 
@@ -21,6 +23,7 @@ Be warned - there is also a brLight app, which might look like brMesh, but the p
 - Per-light capabilities for RGB-only, white-only and single-white bulbs
 - Group control (all bulbs in a group change at the same instant)
 - The bulbs' built-in effects (flash and fade sequences) on group lights
+- Auto-Discovery (opt-in, `mesh_key: auto`): enroll factory-new or app-paired bulbs without the phone app, take over an existing working mesh without switching a light, and explicitly identify individual bulbs — see [Auto-Discovery](#auto-discovery)
 
 ## Configuration
 
@@ -37,7 +40,9 @@ esp32:
 # or another component needs it; see "Bulbs don't respond" under Troubleshooting.
 esp32_ble_server:
 
-# Source configuration (pinned to a release; use @main for the latest unreleased changes)
+# Source configuration (pinned to an upstream release; use @main for the latest
+# unreleased changes). Auto-Discovery is not in upstream: for it, use
+# github://clsferguson/esphome-fastcon@main instead.
 external_components:
   - source: github://dennispg/esphome-fastcon@v1.1.1
 
@@ -268,7 +273,53 @@ These layouts were worked out by analysing the brMesh Android app (5.92), for in
 
 ## Auto-Discovery
 
-Auto-discovery is **opt-in and experimental**. Existing hexadecimal `mesh_key` configurations do not initiate scans, pair or change bulb keys. FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. Discovery heartbeats can confirm membership; state-bearing heartbeats are described under [Receiving bulb state](#receiving-bulb-state).
+Auto-discovery is **opt-in and experimental** (`mesh_key: auto`). FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. For radio confirmation of membership, only eligible independent status counts; the accepted heartbeat format is still a synthetic, not hardware-validated contract — see [Receiving bulb state](#receiving-bulb-state).
+
+### How auto-discovery works
+
+The controller saves **one shared mesh key** and a record for each slot: the bulb's six-byte factory identity (DID), if known, its assigned light number, and its confirmation provenance (pending, independent/legacy, manual or owner import). A slot is an ESPHome entity; a light number is the address used on the radio. They need not be the same number.
+
+- **You start provisioning.** An empty controller boots with no discovery advertising or scans. A finished controller does not resume provisioning, guess keys or automatically retry; it can still send your normal controls and, with claimed bulbs, run short passive telemetry scans. Reboot never resends unfinished owner-session commands. Persistence-only retries after a storage failure are not radio retries.
+- **Owner sessions are bounded.** Pair next bulb and Retry pending have a fixed **30-second deadline**, with at most **12 WAKE and 3 SET_KEY commands scheduled per session**. Sparse-import LISTEN and Identify also have 30-second windows; a known-mapping import finishes immediately. These are software command limits, not measured over-air packet counts. Clear Pairing and legacy active enumeration are separate operations: the former's factory window uses `scan_timeout_s`, not the pair-next deadline.
+- **The saved key is reused.** It is randomly seeded once for a fresh controller. Pair next bulb, Retry pending and Identify never rotate it. Quiet import deliberately replaces it with the supplied key; Clear Pairing can generate a new one.
+- **Read the outcome, not just the light entity.** Reported owner-session states go to the **Pairing State** sensor and logs; warnings flag failures or deliberate lighting. The sensor retains the last reported state, with staged DID(s) appended, even after the session is operationally idle. An optimistic Home Assistant state is not confirmation from a bulb.
+- **An unknown radio stops work.** The `RADIO_UNKNOWN` interlock ends active owner sessions and blocks control writes, provisioning transmissions and discovery scans until a late successful advertising-stop completion clears it or you reboot. Ended sessions and discarded commands are not replayed.
+
+**Controller mode matters:** `fastcon.pair_next_bulb`, `fastcon.retry_pending`, `fastcon.import_mesh` and `fastcon.identify` are registered YAML actions, but function only on `mesh_key: auto` controllers. They do not pair, import or identify on an explicit-key controller, even if it has a tracker for receiving state. Explicit-key controllers do not start scans themselves. `fastcon.set_mesh_key` is different: it supports runtime key overrides in either mode; see [Persistence and runtime fallback](#persistence-and-runtime-fallback).
+
+### Adding bulbs: choose your path
+
+These paths are for **FastCon-compatible bulbs**. If your lights were paired with brMesh/brLight, check the protocol first: the similarly named brLight app can use a different protocol, as noted above. Discovery does not add support for that other protocol.
+
+| Situation | Action | Result |
+| --- | --- | --- |
+| Factory-new bulb, never added to an app | Pair next bulb → power on that bulb → check its DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
+| App-paired bulbs; you know the app's current key and numbers | [Get the key with ADB](#finding-your-mesh-key-fallback), then `fastcon.import_mesh` with `replace_existing: true` and `light_ids` | Quiet takeover: saves that existing key and your mappings, with zero radio commands. |
+| App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | WAKE during its boot window permits SET_KEY to replace its old key. Firmware timing still needs field validation. |
+| Whole working mesh moving to a new controller | Copy the old controller's **Mesh Key** and **Paired Lights** slot/number mapping into `fastcon.import_mesh`, with `replace_existing: true` | Keeps the bulbs' existing key; no bulb re-keying or lighting. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh). |
+| You know the key/number but not which physical bulb it is | Run [Identify](#explicit-per-light-identify-and-visible-confirmation) for that one address | Turns that address on at full brightness; you can confirm what you personally saw. |
+| A saved assignment is pending | Retry pending; power-cycle only that target if needed | Resumes one saved DID/key/number without clearing other slots. |
+| You deliberately want to start over | [Clear Pairing](#inspecting-and-clearing-pairing-state) | Clears controller mappings, then opens a factory window or re-enumerates under an override key. Does **not** erase bulb NVRAM. |
+
+#### Factory-new bulbs (never in any app)
+
+1. Press **Pair next bulb** to start the session.
+2. **Power the bulb on, or power-cycle it**, so it advertises its factory identity. Power-cycle only the intended bulb.
+3. Watch **Pairing State** change from `searching` to `confirm_target`, followed by the staged **six-byte factory DID**. Check that only one DID is staged.
+4. Press **Pair next bulb again**. This second press is your explicit confirmation of the target, not a second search. The controller reserves a slot/light number and saves the pending record **before** sending SET_KEY to install its shared key.
+5. Eligible independent status under that key at the saved number produces `success` and binds the slot. **Repeat for each bulb.** Without confirmation, the record stays pending: use Retry pending, not a reboot or Clear Pairing.
+
+Two candidates mean ambiguity, not permission to pair both. See [Pair next bulb](#pair-next-bulb-additive-explicit-owner-session) for deadlines, cancellation, pending outcomes and the still-unvalidated radio confirmation requirements.
+
+#### Bulbs already paired to someone's app — two routes
+
+**Route A — QUIET takeover: keep the app's current key.** Find it using [Finding Your Mesh Key (Fallback)](#finding-your-mesh-key-fallback), then note the light numbers: the app normally numbers bulbs in the order added, **1, 2, 3, …**. Configure `fastcon.import_mesh` with that key, the numbers in slot order as `light_ids`, and **`replace_existing: true`**; use the [Quiet transfer example](#quiet-transfer-of-an-existing-working-mesh). Import sends **zero radio commands**: nothing lights up, and no bulb key changes. If you know only the key, omit `light_ids`; the controller listens passively for 30 seconds, but quiet bulbs may reveal nothing.
+
+The app **rotates its mesh key on add/room changes** ([AdysTech's protocol reference](https://github.com/AdysTech/br-mesh-controller/blob/main/protocol.md), §2.7). An imported key stays valid only while the app stops touching/re-keying that mesh. Close the app after extracting the key and avoid re-adding or re-grouping those bulbs in it afterwards. Import replaces the controller's existing key/mappings; it is not an additive operation.
+
+**Route B — RE-PAIR the bulb to the controller: replace its saved key.** The same reference (§2.9) describes a short pairing window on **every power-on**. WAKE heard during that window allows a following SET_KEY to replace the saved key. There is **no physical reset switch** on those bulbs; a plain reboot **without WAKE keeps the old key**.
+
+Keep the app closed, press **Pair next bulb**, then **power-cycle only that bulb**. Follow the factory-new steps above: wait for `confirm_target`, check its DID, then press Pair next bulb again. This uses the controller's shared key instead of the app's key; you do not need to extract the old key. The boot window's timing depends on bulb firmware and **still needs field validation**. If you miss it, the bounded session ends and returns to operational idle — **no background key sweep or automatic retry**. Read the retained outcome and use Retry pending if a record was reserved; otherwise start a new session when ready.
 
 ### Flashing four lights once
 
@@ -287,7 +338,7 @@ esp32_ble_tracker:
     window: 25ms
 
 external_components:
-  - source: github://dennispg/esphome-fastcon@main
+  - source: github://clsferguson/esphome-fastcon@main
 
 fastcon:
   mesh_key: auto
@@ -347,21 +398,11 @@ template:
               entity_id: light.fastcon_1
 ```
 
-Entity IDs may include the ESPHome node name or have been renamed; use the actual IDs in Home Assistant. The wrapper above provides on/off control only; add brightness and color actions if needed. If ESPHome gains per-entity availability, linked state can instead map directly to native availability. A bound slot becomes controllable when discovery completes; a failed search leaves slots inert.
-
-### Fast manual reclaim of app-paired bulbs
-
-The primary protocol reference is [AdysTech's byte-level capture](https://github.com/AdysTech/br-mesh-controller/blob/main/protocol.md), including its boot-window keying lifecycle (§2.9). On those bulbs, **every boot briefly opens a pairing window**: WAKE heard then allows SET_KEY to replace the saved key. There is no physical reset switch. Simply rebooting without WAKE keeps the old key.
-
-For app-free enrollment, start **Pair next bulb**, then **power-cycle only the intended bulb** into its supported factory pairing window (or follow its documented physical reset). Confirm its staged factory DID before installing the controller key. Repeat for each bulb. Hardware timing and the physical reset/window depend on the bulb firmware and still require field validation.
-
-**If the pairing window is missed, the session ends and returns to idle.** It does not broadcast candidate keys or automatically retry. WAKE/SET_KEY rounds exist only inside an explicitly started bounded session (or a deliberate Clear Pairing reset), never in a background key sweep.
-
-The app **rotates its mesh key on add/room changes** (§2.7). An imported app key is only valid until it is changed again. Importing a known key keeps that existing key; power-cycle/WAKE reclaim instead installs a controller-owned key. Close the app during discovery and avoid re-adding/re-grouping the bulbs in it afterwards.
+Entity IDs may include the ESPHome node name or have been renamed; use the actual IDs in Home Assistant. The wrapper above provides on/off control only; add brightness and color actions if needed. If ESPHome gains per-entity availability, linked state can instead map directly to native availability. A bound slot becomes controllable when discovery completes; unbound slots stay inert after a failed search, while existing claimed bindings are retained.
 
 ### Pair next bulb (additive, explicit owner session)
 
-An empty controller boots quietly: no advertising and no scans. The shared key is seeded once and saved; starting a session never rotates it. Saved FACTORY and legacy RECOVERY checkpoints become inactive RETAINED records on boot, preserving all DIDs, numbers, keys and pending assignments. Claimed slots remain usable under a known key, with normal short passive telemetry scans. Boot never resumes SET_KEY, even after a lost confirmation.
+On boot, legacy RECOVERY checkpoints migrate to inactive RETAINED records. Saved FACTORY checkpoints also become inactive: DONE if there are saved records and all are claimed, otherwise RETAINED. All DIDs, numbers, saved keys and pending assignments are preserved. Claimed slots remain usable under a known key, with normal short passive telemetry scans. Boot never resumes SET_KEY, even after a lost confirmation.
 
 Add two template buttons (controller `id` may be supplied as `{id: my_controller}`):
 
@@ -377,14 +418,14 @@ button:
       - fastcon.retry_pending
 ```
 
-These actions operate only on `mesh_key: auto` controllers; explicit-key controllers remain transmit-only unless a tracker is otherwise configured, and pairing actions do nothing there.
+Use these buttons on a `mesh_key: auto` controller, as described under [How auto-discovery works](#how-auto-discovery-works).
 
 1. **Start → power-cycle → stage.** Press Pair next bulb, then power-cycle the intended bulb. The `Pairing State` sensor reports `searching`, then `confirm_target` with its six-byte factory DID. Only an eligible factory identity is staged. Repeated advertisements are deduplicated by DID against every claimed and pending record, never by advertiser MAC. Two DIDs can share one MAC. A previously claimed DID produces `already_claimed` without re-keying it.
 2. **Owner confirms the target.** Check that only the intended bulb was power-cycled and that exactly one DID is staged, then press **Pair next bulb again**. This second press is explicit target confirmation; a repeated packet or MAC match is not confirmation. With two or more candidates the second press or deadline reports `ambiguous` and sends zero SET_KEY writes. Separate/reset the intended bulb and start a new session. Candidate storage is capped at two DIDs, sufficient to prove ambiguity.
 3. **Reserve → persist → transmit.** Confirming one DID reserves the next available slot/unused light number and flushes its pending DID, number and the existing shared key before SET_KEY. Existing claimed records remain byte-stable. A full controller reports `full` without sending even WAKE or changing slots. SET_KEY uses the existing factory codec, includes the selected six-byte DID and reserved number, and installs the **same** controller key. A non-forwarded type-3/opcode-4 independent status under that key at the reserved number confirms membership; a shared advertiser MAC alone cannot confirm or repair a pending identity. Success reports `success`, binds that slot and returns to steady behavior. No completion group ON is added by this action.
 4. **Bounded lifetime and attempts.** Each action opens a **30-second deadline**, independent of `scan_timeout_s` and never renewed by packets, retries or delayed BLE availability. At most **12 WAKE commands and 3 SET_KEY commands** are scheduled per session, interleaved with saved-key addressed probes and the existing 200 ms passive scan bursts/rests. Each scheduled command also has the transport's bounded raw/start rejection policy; these are software requests, not measured over-air packets. No new provisioning command starts after the deadline; an advertisement already in flight finishes through the existing bounded stop handshake. The RADIO_UNKNOWN interlock blocks session starts, writes and scans; an active session ends on that fault and is not replayed after a late successful stop.
-5. **Timeout, silence, cancellation and retry.** Silence/ineligible traffic ends with a warning and `no_eligible_identity`, then idle. A single eligible but unconfirmed staged DID is reserved/persisted at the deadline **without SET_KEY**, reporting `timeout_pending`; explicit Retry pending is the subsequent owner confirmation. An adopted-but-unconfirmed bulb also ends as `timeout_pending`, preserving the same DID/key/number. Press Pair next a third time during a confirmed session to cancel (`cancelled_pending`); pending state is retained. With no staged target, a second press cancels without changing records. Storage/radio failures report `storage_error`/`radio_error` and stop. All failure outcomes are visible in `Pairing State`, component warnings and logs.
-6. **Retry pending, never reboot to retry.** Press Retry pending to authorize the oldest unclaimed slot (one target per call). It first probes the saved number under the saved key; if already adopted, the matching heartbeat can finish without another SET_KEY. A factory-key SET_KEY is allowed only after that exact saved DID exposes an eligible factory identity during this retry window. Power-cycle that bulb again if necessary. No MAC-triggered repair or key guessing is used by pair-next/retry. Pair next refuses to open a new adoption session while any pending record exists (`pending_retry`), so it cannot duplicate or strand it. Further pending slots require further explicit retries. `no_pending` means there is nothing to resume.
+5. **Timeout, silence, cancellation and retry.** Silence/ineligible traffic ends with a warning and `no_eligible_identity`, then returns to operational idle (the sensor keeps that outcome). A single eligible but unconfirmed staged DID is reserved/persisted at the deadline **without SET_KEY**, reporting `timeout_pending`; explicit Retry pending is the subsequent owner confirmation. An adopted-but-unconfirmed bulb also ends as `timeout_pending`, preserving the same DID/key/number. Press Pair next a third time during a confirmed session to cancel (`cancelled_pending`); pending state is retained. With no staged target, a second press cancels without changing records. Storage/radio failures report `storage_error`/`radio_error` and stop. All failure outcomes are visible in `Pairing State`, component warnings and logs.
+6. **Retry pending, never reboot to retry.** Press Retry pending to authorize the first pending slot in slot order (one target per call). It first probes the saved number under the saved key; if already adopted, the matching heartbeat can finish without another SET_KEY. A factory-key SET_KEY is allowed only after that exact saved DID exposes an eligible factory identity during this retry window. Power-cycle that bulb again if necessary. No MAC-triggered repair or key guessing is used by pair-next/retry. Pair next refuses to open a new adoption session while any pending record exists (`pending_retry`), so it cannot duplicate or strand it. Further pending slots require further explicit retries. `no_pending` means there is nothing to resume.
 
 **Clear Pairing stays separate and destructive.** It clears mappings, keeps a runtime-override key (enumeration) or seeds a fresh key and runs the legacy bounded factory reset flow. It does not start a Pair next session or use its confirmation step. Do not use it to retry an additive enrollment: it discards the saved assignments you are preserving. **Legacy active enumeration** with `fastcon.set_mesh_key` also remains separate (it is **not quiet import**): it clears/re-enumerates addresses 1..16 under the supplied key, never installs a key into bulbs. It is rejected while a pair-next session is active; cancel or wait for its outcome first.
 
@@ -483,6 +524,45 @@ In explicit-key configurations, runtime overrides persist when the action is con
 Discovery builds create four entities automatically (no YAML edits): a diagnostic "Pairing State" text sensor showing the last session outcome and staged factory DID(s), a diagnostic text sensor named "Paired Lights" (mdi:lan-connect) listing each recorded bulb as `light number: factory device identity (claimed, manual, owner import or pending)`, a diagnostic text sensor named "Mesh Key" (mdi:key-variant) showing the shared mesh key as eight lowercase hex characters (or `unknown` while no key is confirmed), and a "Clear Pairing" button (mdi:link-off). The factory identity is displayed in conventional address order, reversing the six bytes recorded in wire order (for example, `E8 70 72 F2 E7 70` displays as `70:e7:f2:72:70:e8`); pairing retains the original wire order. Records without a saved factory identity, including independent-status-only records, show `identity unknown` rather than a BLE advertiser address. The sensors update immediately when the record changes and re-derive on a slow polling fallback.
 
 Pressing the button empties the controller's pairing state (memory and stored record), unbinds all slots, and re-enters discovery without a restart or reflash: with a configured runtime-override key it re-enumerates under that key, otherwise it opens a fresh factory window with a new random key. The button only resets the controller side: it does not clear the bulbs' own NVRAM. A bulb that keeps a non-factory key requires a known-key import or a power-cycle during the factory boot window; there is no automatic recovery sweep. Do not use Clear Pairing merely to retry a pending or retained partial installation: it discards the controller's saved key/mappings.
+
+### Pairing State reference
+
+The table lists the **base value**; staged factory DID(s) can follow it in the sensor text. A terminal value stays visible after the operation stops — operational idle does not automatically change it to `idle`. This is not a bulb reachability sensor. Some invalid or out-of-sequence calls (for example, Identify confirmation for another address) are rejected without a new sensor value; a stale value is not evidence that your latest call succeeded.
+
+| Value | Meaning | What to do next |
+| --- | --- | --- |
+| `idle` | Initial state, or Clear Pairing has reset the owner-session state. It does not describe a legacy factory/enumeration operation's progress. | Choose your onboarding path; after Clear Pairing, follow its separate reset flow. |
+| `searching` | A Pair next session is looking for an eligible factory DID. | Power on/power-cycle only the intended bulb and watch for its DID. |
+| `confirm_target` | One eligible DID is staged; no SET_KEY is authorized yet. | Check the target, then press Pair next bulb again before the deadline. |
+| `multiple_candidates` | At least two distinct DIDs were seen; no unique target can be selected. | Do not confirm either as a guess. End/wait out the session, isolate one bulb, then start again. |
+| `pairing` | You confirmed one DID and its pending slot/number is saved. Keying/probing is authorized within the remaining session. | Wait for `success` or a terminal outcome; another Pair next press cancels. |
+| `retrying` | Retry pending has authorized one saved assignment. | Power-cycle that target if needed; wait for confirmation. |
+| `success` | Eligible independent status confirmed the saved key/number and the slot was bound. | Use the light or start Pair next for another bulb. |
+| `already_claimed` | The seen DID already has a claimed record; the search ended without re-keying it. | Use its existing slot; power-cycle the intended new bulb in a new session. |
+| `ambiguous` | The second press or deadline ended a search with multiple candidates; no SET_KEY was sent. | Isolate one intended bulb and start a new session. |
+| `no_eligible_identity` | The deadline passed without an eligible factory DID. | Check bulb power/window timing and explicitly start again. |
+| `timeout_pending` | The deadline ended with a saved but unconfirmed assignment. A staged-only target is saved without SET_KEY. | Use Retry pending; it retains the same DID/key/number. |
+| `cancelled` | You cancelled before any target was staged; records are unchanged. | Start again when ready. |
+| `cancelled_pending` | You cancelled a confirmed Pair next/retry session; its pending record is retained. | Use Retry pending, not Clear Pairing, to continue. |
+| `pending_retry` | A pending assignment needs explicit retry; new enrollment is refused. Also reported for pending records restored at boot. | Press Retry pending for the first pending slot in slot order. |
+| `no_pending` | Retry pending found no saved unconfirmed assignment. | Use Pair next for a new bulb. |
+| `full` | No free slot or unused light number is available; no WAKE was sent. | Check mappings/capacity. Do not clear a working mesh just to retry. |
+| `busy` | Pair next/retry cannot start while another owner or legacy provisioning operation is active. | Wait or cancel the current Pair next session before starting another. |
+| `storage_error` | A required preference save/sync failed; the requested step was not completed. | Inspect logs/storage, preserve existing diagnostics and retry deliberately after the fault is resolved. |
+| `radio_error` | A discovery/radio failure ended a Pair next/retry session. | Inspect Bluetooth/scan warnings, resolve the fault, then retry the saved target if pending. |
+| `radio_unknown` | An owner session was ended/refused because advertising stop is unconfirmed. Radio work is interlocked. | Wait for a late successful stop completion, or reboot; restart the operation explicitly afterwards. |
+| `import_requires_deliberate_replacement` | Import was refused without explicit replacement permission (the YAML schema also requires it). | Check the key/mappings and supply `replace_existing: true` only if replacement is intended. |
+| `import_busy` | Import was refused because the controller cannot replace its record now, such as during advertising or another session. | Wait for idle, then explicitly import again. |
+| `import_saved` | The supplied key and known slot/number mappings were saved without radio commands. These are owner assertions. | Use those mappings or Identify individual addresses to check physical identity. |
+| `import_listening` | An import with unknown slots is in its 30-second passive LISTEN window. | Wait; no probe or key-guessing command will be sent. |
+| `import_listen_verified` | LISTEN saw eligible independent status under the imported key. Available unknown slots may have been filled. | Inspect Paired Lights; this does not mean every bulb was found or physically identified. |
+| `import_listen_inconclusive` | LISTEN ended without eligible independent status; the imported key/mappings remain saved. | Silence is not a wrong-key verdict. Verify your source key/numbers or deliberately Identify one address. |
+| `identify_will_light_selected_address` | Identify has reserved/found the selected number and queued one full-brightness addressed ON. This is intent, not delivery confirmation. | Observe the physical bulb; confirm that same address within 30 seconds only if you saw the intended result. |
+| `identify_manual` | Your visible-result confirmation was saved as MANUAL; the confirmation action sent nothing. | Use the binding; set the desired final light state yourself. |
+| `identify_verified` | Eligible independent status confirmed the selected number under the current key. | Use the binding; this remains protocol evidence, not cryptographic authentication. |
+| `identify_inconclusive` | Identify's window ended without visible or independent-status confirmation; a new reservation remains pending. | Check key/number and the physical result, then deliberately Identify again if appropriate. |
+
+The boot warning **`Provisioning inactive` is a log line, not a Pairing State sensor value**. It describes retained provisioning records, not an active session.
 
 ### Software tests
 

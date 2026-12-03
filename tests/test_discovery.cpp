@@ -2727,14 +2727,15 @@ static void pair_tick(TestController &c, esp32_ble_tracker::ESP32BLETracker &t, 
         if (t.scanning) for (const auto &f : frames) receive(c, f, 42);
     }
 }
-static std::vector<uint8_t> pair_body(const std::vector<uint8_t> &ad)
+static std::vector<uint8_t> pair_body(const std::vector<uint8_t> &ad,
+                                      const std::array<uint8_t, 4> &mesh_key = app_mesh_key(1234))
 {
     std::vector<uint8_t> rf(15, 0);
     rf.insert(rf.end(), ad.begin() + 7, ad.end());
     WhiteningContext ctx; whitening_init(0x25, ctx); whitening_encode(rf, ctx);
     std::vector<uint8_t> body(rf.begin() + 21, rf.begin() + 37);
     for (unsigned i = 0; i < 4; i++) body[i] ^= DEFAULT_ENCRYPT_KEY[i];
-    const auto key = ((body[0] >> 4) & 7) == 2 ? DEFAULT_ENCRYPT_KEY : app_mesh_key(1234);
+    const auto key = ((body[0] >> 4) & 7) == 2 ? DEFAULT_ENCRYPT_KEY : mesh_key;
     for (unsigned i = 4; i < 16; i++) body[i] ^= key[(i - 4) & 3];
     return body;
 }
@@ -2934,9 +2935,192 @@ static void test_pair_pending_dedup()
     assert(c.discovery_.count == 4 && pair_writes() > 0); pair_stable(old,c);
 }
 
+// Port of the independent review's stopped-factory probe: production setup and
+// Clear Pairing, not the legacy prepare() fixture or reboot migration.
+static void test_stopped_factory_probe()
+{
+    test_preferences.clear(); test_advertisements.clear();
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    c.set_preference_key(1); c.set_discovery(&t,4,1); c.setup();
+    c.clear_pairing();
+    pair_tick(c,t,2500,{pair_identity(4)});
+    assert(c.discovery_.count == 1 && !c.discovery_.bulbs[0].claimed && c.discovery_stopped_);
+    retry_pair(c);
+    std::cout << "STOPPED FACTORY RETRY observed state=" << pair_state(c)
+              << " phase=" << unsigned(c.discovery_.phase) << " stopped=" << c.discovery_stopped_ << std::endl;
+    assert(pair_state(c) == "retrying" && "Explicit Retry pending must resume a stopped pending FACTORY record without requiring reboot");
+}
+
+// Decode every retry packet: only the selected saved DID/number may be keyed or
+// probed. Count the actual advertisements rather than trusting session counters.
+static void assert_factory_retry_radio(const DiscoveryRecord &old, unsigned target, bool exhausted = false)
+{
+    unsigned wakes = 0, writes = 0, probes = 0;
+    for (const auto &ad : test_advertisements) {
+        const auto body = pair_body(ad, old.key);
+        const unsigned type = (body[0] >> 4) & 7;
+        if (type == 0) ++wakes;
+        else if (type == 2) {
+            ++writes;
+            assert(std::equal(body.begin()+4, body.begin()+10, old.bulbs[target].did.begin()));
+            assert(body[10] == old.bulbs[target].light_id && body[11] == 1);
+            assert(std::equal(body.begin()+12, body.end(), old.key.begin()));
+        } else {
+            ++probes;
+            assert(type == 5 && (body[4] & 15) == 2 && body[5] == old.bulbs[target].light_id);
+        }
+    }
+    assert(wakes <= 12 && writes > 0 && writes <= 3 && probes > 0 && probes <= 30);
+    if (exhausted) assert(wakes == 12 && writes == 3);
+}
+
+static void test_retry_stopped_factory_empty()
+{
+    test_preferences.clear(); test_advertisements.clear();
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    FastconLight slot(0); slot.set_slot(1); slot.set_controller(&c); c.register_light(&slot);
+    c.set_preference_key(1); c.set_discovery(&t,4,1); c.setup();
+    c.clear_pairing();
+    const auto key = c.mesh_key_;
+    pair_tick(c,t,2500,{pair_identity(4)});
+    assert(c.discovery_.phase == DiscoveryPhase::FACTORY && c.discovery_stopped_);
+    assert(c.discovery_.count == 1 && !c.discovery_.bulbs[0].claimed && slot.get_light_id() == 0);
+    const auto old = c.discovery_;
+    auto pref = global_preferences->make_preference<DiscoveryRecord>(1,true);
+    DiscoveryRecord saved{};
+    assert(pref.load(&saved) && std::memcmp(&saved, &old, sizeof(saved)) == 0);
+
+    // Even a stopped FACTORY state must respect the unknown-radio interlock.
+    c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+    retry_pair(c);
+    assert(pair_state(c) == "radio_unknown" && c.discovery_.phase == DiscoveryPhase::FACTORY);
+    pair_stable(old,c);
+    c.adv_state_ = TestController::AdvertiseState::IDLE;
+    test_advertisements.clear();
+    const auto start = test_now;
+    const auto scans = t.starts;
+    retry_pair(c);
+    assert(pair_state(c) == "retrying");
+    assert(c.discovery_.phase == DiscoveryPhase::RETAINED && !c.discovery_stopped_);
+    pair_stable(old,c);
+    pair_tick(c,t,29990,{pair_identity(4),pair_identity(5)});
+    assert(pair_state(c) == "retrying");
+    pair_tick(c,t,20,{pair_identity(4)});
+    assert(test_now - start == 30010 && pair_state(c) == "timeout_pending");
+    pair_tick(c,t,1000); // drain the last transport/scan handoff
+    assert_factory_retry_radio(old,0,true);
+    std::cout << "Stopped factory retry: scans=" << t.starts - scans
+              << " records=" << unsigned(c.discovery_.count) << " slot=" << unsigned(slot.get_light_id()) << std::endl;
+    // Every confirmed scan consumes the existing 200 ms burst within 30 s.
+    assert(t.starts - scans <= 30000 / 200 + 1 && c.discovery_.count == 1 && slot.get_light_id() == 0);
+    pair_stable(old,c);
+    assert(pref.load(&saved) && saved.key == key && saved.count == old.count);
+    assert(std::memcmp(saved.bulbs.data(), old.bulbs.data(), sizeof(saved.bulbs)) == 0);
+    const auto ads = test_advertisements.size(); const auto stopped_scans = t.starts;
+    pair_tick(c,t,35000,{pair_identity(4)});
+    assert(test_advertisements.size() == ads && t.starts == stopped_scans);
+
+    // No reboot, key rotation or slot reassignment is needed for confirmation.
+    retry_pair(c); assert(pair_state(c) == "retrying");
+    pair_tick(c,t,1500,{heartbeat(key,old.bulbs[0].light_id)});
+    assert(pair_state(c) == "success" && c.discovery_.bulbs[0].claimed);
+    assert(c.discovery_.count == 1 && c.mesh_key_ == key && c.discovery_.key == key);
+    assert(c.discovery_.bulbs[0].did == old.bulbs[0].did && c.discovery_.bulbs[0].light_id == old.bulbs[0].light_id);
+    assert(slot.get_light_id() == old.bulbs[0].light_id && c.ready());
+    assert(pref.load(&saved) && saved.key == key && saved.bulbs[0].claimed);
+    assert(saved.bulbs[0].did == old.bulbs[0].did && saved.bulbs[0].light_id == old.bulbs[0].light_id);
+}
+
+static void test_retry_stopped_factory_partial()
+{
+    // Include two pending targets as well as the requested one-pending case to
+    // prove stable record/slot order, not identity-byte or arrival-at-retry order.
+    for (unsigned pending : {1u,2u}) {
+        test_preferences.clear(); test_advertisements.clear();
+        TestController c; esp32_ble_tracker::ESP32BLETracker t;
+        FastconLight first(0), second(0), third(0), fourth(0);
+        std::vector<FastconLight *> slots{&first,&second,&third,&fourth};
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            slots[i]->set_slot(i+1); slots[i]->set_controller(&c); c.register_light(slots[i]);
+        }
+        c.set_preference_key(1); c.set_discovery(&t,4,4); c.setup(); c.clear_pairing();
+        const auto key = c.mesh_key_;
+        std::vector<std::vector<uint8_t>> identities{pair_identity(1),pair_identity(2),pair_identity(4)};
+        if (pending == 2) identities.push_back(pair_identity(3));
+        pair_tick(c,t,1500,identities);
+        assert(c.discovery_.count == 2 + pending);
+        pair_tick(c,t,1500,{heartbeat(key,1),heartbeat(key,2)});
+        pair_tick(c,t,2500);
+        assert(c.discovery_.phase == DiscoveryPhase::FACTORY && c.discovery_stopped_);
+        assert(c.discovery_.bulbs[0].claimed && c.discovery_.bulbs[1].claimed && !c.discovery_.bulbs[2].claimed);
+        assert(first.get_light_id() == 1 && second.get_light_id() == 2 && third.get_light_id() == 0);
+        const auto old = c.discovery_;
+        test_advertisements.clear();
+        retry_pair(c); assert(pair_state(c) == "retrying");
+        assert(c.discovery_.phase == DiscoveryPhase::RETAINED); pair_stable(old,c);
+        // A later pending number and unrelated DID cannot hijack this retry.
+        pair_tick(c,t,4000,{pair_identity(4),pair_identity(5),heartbeat(key,4)});
+        assert(pair_state(c) == "retrying" && c.discovery_.count == old.count);
+        assert_factory_retry_radio(old,2);
+        pair_stable(old,c);
+        pair_tick(c,t,1500,{heartbeat(key,3)});
+        assert(pair_state(c) == "success" && third.get_light_id() == 3);
+        auto expected = old; expected.phase = DiscoveryPhase::RETAINED; expected.bulbs[2].claimed = 1;
+        assert(std::memcmp(&c.discovery_, &expected, sizeof(expected)) == 0);
+        DiscoveryRecord saved{};
+        assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+        assert(std::memcmp(&saved, &expected, sizeof(expected)) == 0);
+        pair_tick(c,t,1000);
+        const auto ads = test_advertisements.size();
+        pair_tick(c,t,35000,identities);
+        assert(test_advertisements.size() == ads); // no legacy multi-target resume
+        assert(first.get_light_id() == 1 && second.get_light_id() == 2 && fourth.get_light_id() == 0);
+        if (pending == 2) {
+            assert(!c.discovery_.bulbs[3].claimed);
+            test_advertisements.clear();
+            retry_pair(c); assert(pair_state(c) == "retrying");
+            pair_tick(c,t,4000,{pair_identity(3)});
+            assert_factory_retry_radio(expected,3);
+            pair_tick(c,t,1500,{heartbeat(key,4)});
+            assert(pair_state(c) == "success" && fourth.get_light_id() == 4);
+            expected.bulbs[3].claimed = 1;
+            assert(std::memcmp(&c.discovery_, &expected, sizeof(expected)) == 0);
+        }
+    }
+}
+
+static void test_retry_active_busy()
+{
+    test_preferences.clear(); test_advertisements.clear();
+    TestController factory; esp32_ble_tracker::ESP32BLETracker tf;
+    factory.set_preference_key(1); factory.set_discovery(&tf,4,10); factory.setup(); factory.clear_pairing();
+    pair_tick(factory,tf,1500,{pair_identity(4)});
+    const auto old = factory.discovery_;
+    assert(old.phase == DiscoveryPhase::FACTORY && old.count == 1 && !factory.discovery_stopped_);
+    const auto ads = test_advertisements.size(); const auto scans = tf.starts;
+    retry_pair(factory);
+    assert(pair_state(factory) == "busy" && factory.warning && !factory.discovery_stopped_);
+    assert(std::memcmp(&factory.discovery_, &old, sizeof(old)) == 0);
+    assert(test_advertisements.size() == ads && tf.starts == scans);
+
+    // The other active-session guard must still hold after the FACTORY fix.
+    const auto claimed = pair_mesh(3);
+    TestController pairing; esp32_ble_tracker::ESP32BLETracker tp;
+    pair_boot(pairing,tp); pair_stage(pairing,tp);
+    const auto reserved = pairing.discovery_;
+    retry_pair(pairing); assert(pair_state(pairing) == "busy");
+    assert(std::memcmp(&pairing.discovery_, &reserved, sizeof(reserved)) == 0);
+    pair_tick(pairing,tp,1500,{heartbeat(claimed.key,4)});
+    assert(pair_state(pairing) == "success"); pair_stable(claimed,pairing);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1) {
+        test_stopped_factory_probe();
+        test_retry_stopped_factory_empty();
+        test_retry_stopped_factory_partial();
+        test_retry_active_busy();
         test_pair_silence();
         test_pair_radio_late();
         test_pair_disabled_wrap();
@@ -2965,6 +3149,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1) {
         const std::string which(argv[1]);
+        if (which == "stopped-factory") { test_stopped_factory_probe(); return 0; }
+        if (which == "retry-stopped-factory-empty") { test_retry_stopped_factory_empty(); return 0; }
+        if (which == "retry-stopped-factory-partial") { test_retry_stopped_factory_partial(); return 0; }
+        if (which == "retry-active-busy") { test_retry_active_busy(); return 0; }
         if (which == "pair-silence") { test_pair_silence(); return 0; }
         if (which == "pair-radio-late") { test_pair_radio_late(); return 0; }
         if (which == "pair-disabled-wrap") { test_pair_disabled_wrap(); return 0; }

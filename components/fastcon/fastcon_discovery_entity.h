@@ -37,6 +37,18 @@ namespace esphome
             bool published_{false};
         };
 
+        /// Owner-visible session outcome and staged factory DID(s), never advertiser MACs.
+        class FastconPairingSensor : public text_sensor::TextSensor, public PollingComponent
+        {
+        public:
+            FastconPairingSensor() : PollingComponent(FASTCON_ENTITY_POLL_MS) {}
+            void set_controller(FastconController *controller) { controller_ = controller; }
+            void refresh();
+        protected:
+            void update() override { refresh(); }
+            FastconController *controller_{nullptr};
+        };
+
         /// The active shared mesh key as eight lowercase hex characters, or
         /// "unknown" while the key is not known.
         class FastconKeySensor : public text_sensor::TextSensor, public PollingComponent

@@ -44,6 +44,22 @@ namespace esphome
             }
         }
 
+        void FastconPairingSensor::refresh()
+        {
+            if (this->controller_ == nullptr)
+                return;
+            std::string state = this->controller_->pairing_state();
+            for (const auto &candidate : this->controller_->pairing_candidates())
+            {
+                char did[24];
+                snprintf(did, sizeof(did), " %02x:%02x:%02x:%02x:%02x:%02x", candidate.did[5], candidate.did[4],
+                         candidate.did[3], candidate.did[2], candidate.did[1], candidate.did[0]);
+                state += did;
+            }
+            if (this->state != state)
+                this->publish_state(state);
+        }
+
         void FastconKeySensor::refresh()
         {
             if (this->controller_ == nullptr)

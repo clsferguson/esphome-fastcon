@@ -64,3 +64,15 @@ light:
     name: "Fastcon 4"
     slot: 4
     default_transition_length: 0s
+
+# Press once to search, power-cycle one intended bulb, then press again after
+# Pairing State reports its sole factory DID. Retry never clears other mappings.
+button:
+  - platform: template
+    name: Pair next bulb
+    on_press:
+      - fastcon.pair_next_bulb
+  - platform: template
+    name: Retry pending
+    on_press:
+      - fastcon.retry_pending

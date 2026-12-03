@@ -30,6 +30,7 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
         class FastconMacSensor;
         class FastconKeySensor;
+        class FastconPairingSensor;
 #endif
 
         class FastconController : public Component
@@ -45,6 +46,12 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
             const DiscoveryRecord &discovery_record() const { return discovery_; }
             void clear_pairing();
+            void pair_next_bulb();
+            void retry_pending();
+            const std::string &pairing_state() const { return pairing_state_; }
+            size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
+            const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
+            void set_pairing_sensor(FastconPairingSensor *sensor) { pairing_sensor_ = sensor; }
             void set_mac_sensor(FastconMacSensor *sensor) { mac_sensor_ = sensor; }
             void set_key_sensor(FastconKeySensor *sensor) { key_sensor_ = sensor; }
 #endif
@@ -53,9 +60,9 @@ namespace esphome
                 if (adv_state_ == AdvertiseState::RADIO_UNKNOWN)
                     return false;
 #ifdef USE_FASTCON_DISCOVERY
-                return tracker_ == nullptr || discovery_.phase == DiscoveryPhase::DONE ||
+                return !pairing_active_ && (tracker_ == nullptr || discovery_.phase == DiscoveryPhase::DONE ||
                        (((discovery_.phase == DiscoveryPhase::FACTORY && discovery_stopped_) ||
-                         discovery_.phase == DiscoveryPhase::RETAINED) && discovery_.key_known && !discovery_failed_);
+                         discovery_.phase == DiscoveryPhase::RETAINED) && discovery_.key_known && !discovery_failed_));
 #else
                 return true;
 #endif
@@ -167,6 +174,28 @@ namespace esphome
             void setup_preferences_();
             bool save_discovery_();
 #ifdef USE_FASTCON_DISCOVERY
+            // Deadline is independent of BLE availability; attempts never renew it.
+            static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
+            static constexpr uint8_t PAIRING_MAX_WAKES = 12;
+            static constexpr uint8_t PAIRING_MAX_WRITES = 3;
+            FastconPairingSensor *pairing_sensor_{nullptr};
+            std::string pairing_state_{"idle"};
+            std::vector<DiscoveredBulb> pairing_candidates_; // max two: enough to prove ambiguity
+            bool pairing_active_{false};
+            bool pairing_confirmed_{false};
+            bool pairing_factory_seen_{false};
+            uint8_t pairing_target_{255};
+            uint8_t pairing_round_{0};
+            uint8_t pairing_wakes_{0};
+            uint8_t pairing_writes_{0};
+            uint32_t pairing_started_{0};
+            bool begin_pairing_();
+            bool reserve_pairing_();
+            void end_pairing_(const char *state, bool warning);
+            void expire_pairing_();
+            void report_pairing_(const char *state, bool warning);
+            bool parse_pairing_identity_(const std::array<uint8_t, 6> &did, uint64_t mac);
+            void send_pairing_round_();
             enum class DiscoveryIO { SEND, DRAIN, SCAN, STOPPING, REST };
             FastconMacSensor *mac_sensor_{nullptr};
             FastconKeySensor *key_sensor_{nullptr};
@@ -312,6 +341,30 @@ namespace esphome
         public:
             TEMPLATABLE_VALUE(std::string, key)
             void play(const Ts &...x) override { this->parent_->apply_mesh_key(this->key_.value(x...)); }
+        };
+
+        template <typename... Ts>
+        class PairNextBulbAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            void play(const Ts &...) override
+            {
+#ifdef USE_FASTCON_DISCOVERY
+                this->parent_->pair_next_bulb();
+#endif
+            }
+        };
+
+        template <typename... Ts>
+        class RetryPendingAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            void play(const Ts &...) override
+            {
+#ifdef USE_FASTCON_DISCOVERY
+                this->parent_->retry_pending();
+#endif
+            }
         };
 
         // fastcon.set_group: write a group number into one bulb (a one-off setup step)

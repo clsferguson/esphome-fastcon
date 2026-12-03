@@ -93,6 +93,15 @@ SetMeshKeyAction = fastcon_ns.class_(
 AssignMembersAction = fastcon_ns.class_(
     "AssignMembersAction", automation.Action, cg.Parented.template(FastconController)
 )
+PairNextBulbAction = fastcon_ns.class_(
+    "PairNextBulbAction", automation.Action, cg.Parented.template(FastconController)
+)
+RetryPendingAction = fastcon_ns.class_(
+    "RetryPendingAction", automation.Action, cg.Parented.template(FastconController)
+)
+FastconPairingSensor = fastcon_ns.class_(
+    "FastconPairingSensor", text_sensor.TextSensor, cg.PollingComponent
+)
 # Operational entities, created automatically in discovery (mesh_key: auto) builds.
 FastconMacSensor = fastcon_ns.class_(
     "FastconMacSensor", text_sensor.TextSensor, cg.PollingComponent
@@ -139,11 +148,13 @@ def validate_discovery(config):
 CONF_MAC_SENSOR = "mac_sensor"
 CONF_KEY_SENSOR = "key_sensor"
 CONF_CLEAR_PAIRING = "clear_pairing"
+CONF_PAIRING_SENSOR = "pairing_sensor"
 
 # Operational entity ids for discovery builds. They get auto-generated names; the
 # keys exist so a user can pin an id without adding a visible option.
 DISCOVERY_ENTITY_SCHEMA = cv.Schema(
     {
+        cv.GenerateID(CONF_PAIRING_SENSOR): cv.declare_id(FastconPairingSensor),
         cv.GenerateID(CONF_MAC_SENSOR): cv.declare_id(FastconMacSensor),
         cv.GenerateID(CONF_KEY_SENSOR): cv.declare_id(FastconKeySensor),
         cv.GenerateID(CONF_CLEAR_PAIRING): cv.declare_id(FastconClearPairingButton),
@@ -263,6 +274,17 @@ async def to_code(config):
         )
         cg.add(key_sensor.set_controller(var))
         cg.add(var.set_key_sensor(key_sensor))
+        pairing_sensor = cg.new_Pvariable(discovery[CONF_PAIRING_SENSOR])
+        await cg.register_component(pairing_sensor, {})
+        await text_sensor.register_text_sensor(pairing_sensor, {
+            CONF_ID: discovery[CONF_PAIRING_SENSOR],
+            CONF_NAME: "Pairing State",
+            CONF_ICON: "mdi:link-plus",
+            CONF_ENTITY_CATEGORY: ENTITY_CATEGORY_DIAGNOSTIC,
+            CONF_DISABLED_BY_DEFAULT: False,
+        })
+        cg.add(pairing_sensor.set_controller(var))
+        cg.add(var.set_pairing_sensor(pairing_sensor))
         clear_pairing = cg.new_Pvariable(discovery[CONF_CLEAR_PAIRING])
         await button.register_button(
             clear_pairing,
@@ -376,4 +398,27 @@ async def set_mesh_key_to_code(config, action_id, template_arg, args):
     cg.add(parent.set_preference_key(cg.RawExpression(
         f'fnv1_hash("fastcon.discovery.{config[CONF_ID]}")'
     )))
+    return var
+
+
+# Like other controller actions, omit id for the default controller or provide
+# {id: controller_name}. Explicit-key controllers safely ignore pairing actions.
+PAIRING_ACTION_SCHEMA = cv.Schema({cv.GenerateID(): cv.use_id(FastconController)})
+
+
+@automation.register_action(
+    "fastcon.pair_next_bulb", PairNextBulbAction, PAIRING_ACTION_SCHEMA, synchronous=True,
+)
+async def pair_next_bulb_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_action(
+    "fastcon.retry_pending", RetryPendingAction, PAIRING_ACTION_SCHEMA, synchronous=True,
+)
+async def retry_pending_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
     return var

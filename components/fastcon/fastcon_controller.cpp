@@ -61,10 +61,8 @@ namespace esphome
                                              std::function<void()> on_sent, bool changes_color,
                                              const std::vector<uint8_t> &member_light_ids)
         {
-#ifdef USE_FASTCON_DISCOVERY
             if (!this->ready())
                 return false;
-#endif
             std::lock_guard<std::mutex> lock(queue_mutex_);
 
             // Independent single-light fades replace in place: moving each update
@@ -313,7 +311,8 @@ namespace esphome
                 }
                 break;
             case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
-                if (this->adv_state_ != AdvertiseState::STOPPING)
+                if (this->adv_state_ != AdvertiseState::STOPPING &&
+                    this->adv_state_ != AdvertiseState::RADIO_UNKNOWN)
                     break;
                 if (param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS)
                 {
@@ -328,7 +327,11 @@ namespace esphome
                 else
                 {
                     this->stop_attempts_ = 0;
-                    this->stop_retry_pending_ = false;
+                    if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                    {
+                        ESP_LOGW(TAG, "Late advertising stop confirmed; accepting new commands again");
+                        this->status_clear_warning();
+                    }
                     this->adv_state_ = AdvertiseState::GAP;
                     this->state_start_time_ = millis();
                 }
@@ -380,6 +383,11 @@ namespace esphome
 
         void FastconController::loop()
         {
+            // Do not let discovery scans, key changes or queue writes bypass an
+            // unknown advertiser. A late successful stop callback (or reboot) is
+            // required to confirm idle; there is no safe local assumption of it.
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return;
             const uint32_t now = millis();
             // A synchronous start rejection leaves no advertising to stop. Bound
             // its raw-set wait here, even while discovery is using the scanner.
@@ -542,11 +550,13 @@ namespace esphome
                 if (this->tracker_ != nullptr && !this->ready())
                     duration = this->discovery_adv_duration_;
 #endif
-                if (now - state_start_time_ >= duration &&
-                    (!stop_retry_pending_ || now - stop_attempt_at_ >= STOP_RETRY_MS))
+                if (now - state_start_time_ >= duration)
                 {
                     stop_attempt_at_ = now;
-                    stop_retry_pending_ = true;
+                    // Immediate API errors consume the same watchdog budget as
+                    // accepted requests with failed or missing completions.
+                    adv_state_ = AdvertiseState::STOPPING;
+                    stop_attempts_ = 1;
                     const esp_err_t err = esp_ble_gap_stop_advertising();
                     if (err != ESP_OK)
                     {
@@ -557,8 +567,6 @@ namespace esphome
                         ESP_LOGW(TAG, "Error stopping advertisement (err=%d): %s", err, esp_err_to_name(err));
                         break;
                     }
-                    adv_state_ = AdvertiseState::STOPPING;
-                    stop_attempts_ = 1;
                 }
                 break;
             }
@@ -573,10 +581,16 @@ namespace esphome
                     if (this->tracker_ != nullptr && !this->ready())
                         this->discovery_failed_ = true;
 #endif
-                    ESP_LOGW(TAG, "Advertising stop unconfirmed after %u attempts; assuming idle", (unsigned) stop_attempts_);
-                    stop_retry_pending_ = false;
-                    adv_state_ = AdvertiseState::GAP;
-                    state_start_time_ = now;
+                    ESP_LOGW(TAG, "Advertising stop unconfirmed after %u attempts; radio state unknown. "
+                                  "Dropping queued commands and suspending radio work until stop confirmation or reboot",
+                             (unsigned) stop_attempts_);
+                    this->status_set_warning("Advertising stop unconfirmed; reboot if no late confirmation");
+                    std::lock_guard<std::mutex> lock(queue_mutex_);
+                    queue_.clear();
+                    active_command_pending_ = false;
+                    active_command_superseded_ = true;
+                    active_on_sent_ = {};
+                    adv_state_ = AdvertiseState::RADIO_UNKNOWN;
                     break;
                 }
                 stop_attempt_at_ = now;
@@ -592,6 +606,9 @@ namespace esphome
                 }
                 break;
             }
+
+            case AdvertiseState::RADIO_UNKNOWN:
+                break; // Interlocked before discovery_loop_ above.
 
             case AdvertiseState::GAP:
             {

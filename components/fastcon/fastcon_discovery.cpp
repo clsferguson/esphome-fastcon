@@ -18,7 +18,7 @@ namespace esphome
             this->preference_ = global_preferences->make_preference<DiscoveryRecord>(this->preference_key_, true);
             DiscoveryRecord saved{};
             if (this->preference_.load(&saved) && saved.version == 1 && saved.count <= 16 &&
-                saved.candidate <= 10000 && saved.phase <= DiscoveryPhase::FAILED)
+                saved.candidate <= 10000 && saved.phase <= DiscoveryPhase::RETAINED)
             {
                 this->discovery_ = saved;
                 if (saved.runtime_override && saved.configured_key == this->configured_key_)
@@ -105,7 +105,6 @@ namespace esphome
                 this->discovery_failed_ = false;
                 this->failure_reported_ = false;
                 this->probe_id_ = 1;
-                this->heartbeat_seen_ = false;
                 this->mesh_key_confirmed_ = false;
                 this->bind_slots_();
                 if (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING)
@@ -150,14 +149,23 @@ namespace esphome
                 if (!this->save_discovery_())
                     this->discovery_failed_ = true;
             }
-            if (this->discovery_.phase == DiscoveryPhase::RECOVERY && this->discovery_.candidate >= 10000)
-                this->discovery_.phase = DiscoveryPhase::FAILED;
+            if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
+            {
+                // Keep the v1 record layout and every key/identity/slot, but never
+                // resume an old on-air candidate sweep after OTA (even on save failure).
+                this->discovery_.phase = DiscoveryPhase::RETAINED;
+                if (!this->save_discovery_())
+                    this->discovery_failed_ = true;
+            }
+            if (this->discovery_.phase == DiscoveryPhase::RETAINED)
+                ESP_LOGW(TAG, "Legacy key recovery inactive; saved key, claimed and pending bulbs retained. "
+                              "No automatic key sweep. See README for retry options");
             this->mesh_key_ = this->discovery_.key;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 this->restored_pending_[i] = !this->discovery_.bulbs[i].claimed;
             this->bind_slots_();
-            ESP_LOGI(TAG, "Auto-discovery: phase %u, %u saved bulbs, recovery progress %u/10000",
-                     (unsigned) this->discovery_.phase, this->claimed_count_(), this->discovery_.candidate);
+            ESP_LOGI(TAG, "Auto-discovery: phase %u, %u claimed bulbs, %u saved records",
+                     (unsigned) this->discovery_.phase, this->claimed_count_(), this->discovery_.count);
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
                 ESP_LOGI(TAG, "Factory scan: power-cycle unclaimed bulbs now (%us)", (unsigned) (this->scan_timeout_ms_ / 1000));
             if (this->discovery_.phase == DiscoveryPhase::FAILED)
@@ -168,7 +176,7 @@ namespace esphome
         // keep a configured runtime-override key and re-enumerate under it, otherwise
         // re-seed a fresh factory key and open a new factory window. Slot bindings are
         // cleared. The bulbs' own NVRAM is untouched, so a bulb that keeps a non-factory
-        // key re-pairs only via the recovery sweep or a power-cycle in the factory window.
+        // key re-pairs only via a power-cycle in the factory window or a known-key import.
         void FastconController::clear_pairing()
         {
             if (this->discovery_.runtime_override != 0)
@@ -203,11 +211,8 @@ namespace esphome
             this->discovery_failed_ = false;
             this->failure_reported_ = false;
             this->probe_id_ = 1;
-            this->heartbeat_seen_ = false;
             this->mesh_key_confirmed_ = false;
             this->factory_round_ = 0;
-            this->recovery_wake_round_ = false;
-            this->recovery_wake_sent_ = false;
             this->pending_index_ = 0;
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
                 this->discovery_started_ = millis();
@@ -299,7 +304,8 @@ namespace esphome
             if (this->is_self_device_(device))
                 return false;
             if (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
-                 this->discovery_.phase != DiscoveryPhase::DONE) ||
+                 this->discovery_.phase != DiscoveryPhase::DONE &&
+                 this->discovery_.phase != DiscoveryPhase::RETAINED) ||
                 this->discovery_failed_ || this->restart_discovery_)
                 return false;
             bool handled = false;
@@ -309,25 +315,11 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
-                if ((this->discovery_.phase == DiscoveryPhase::FACTORY || this->discovery_.phase == DiscoveryPhase::RECOVERY) &&
-                    decode_factory_identity(frame, did))
+                if (this->discovery_.phase == DiscoveryPhase::FACTORY && decode_factory_identity(frame, did))
                 {
                     handled = true;
                     // The factory window starts once and is never extended by
                     // repeated advertisements of an identity already recorded.
-                    if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
-                    {
-                        // A boot-window identity always preempts the slow app-key search.
-                        // Generate one shared key, never reuse a tentative app candidate.
-                        // It is persisted with the identity before any SET_KEY can send.
-                        const uint32_t random = random_uint32();
-                        for (size_t i = 0; i < 4; i++)
-                            this->discovery_.key[i] = (random >> (8 * i)) & 0xff;
-                        this->mesh_key_ = this->discovery_.key;
-                        this->discovery_.phase = DiscoveryPhase::FACTORY;
-                        this->discovery_started_ = millis();
-                        ESP_LOGI(TAG, "Boot-window reclaim detected; pausing app-key recovery for factory keying");
-                    }
                     uint8_t index = 0;
                     for (; index < this->discovery_.count; index++)
                         if (this->discovery_.bulbs[index].did == did)
@@ -353,8 +345,7 @@ namespace esphome
                     continue;
                 }
                 uint8_t id = 0;
-                const auto key = this->discovery_.phase == DiscoveryPhase::RECOVERY
-                                     ? app_mesh_key(this->discovery_.candidate) : this->mesh_key_;
+                const auto &key = this->mesh_key_;
                 if (!decode_heartbeat(frame, key, id))
                     continue;
                 handled = true;
@@ -364,14 +355,7 @@ namespace esphome
                     for (auto *light : this->lights_)
                         if (light->get_light_id() == id)
                             light->adopt_radio_state(state);
-                if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
-                {
-                    this->heartbeat_seen_ = true;
-                    this->mesh_key_ = key;
-                    // A heartbeat proves a possible key, not state telemetry. Low IDs
-                    // are probed separately before making any slot controllable.
-                }
-                else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+                if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
                 {
                     // Any valid keyed heartbeat proves mesh membership, even if an
                     // explicit entity reserves the address or no slot can bind it.
@@ -411,15 +395,14 @@ namespace esphome
 
         void FastconController::queue_discovery_(uint32_t target, const std::vector<uint8_t> &data)
         {
-            // Recovery sends EXACTLY one advertisement per candidate, independent of
-            // normal repeat_count. Factory retries use later nonblocking rounds.
+            // Provisioning sends once per bounded round, independent of normal
+            // repeat_count. Factory retries use later nonblocking rounds.
             std::lock_guard<std::mutex> lock(this->queue_mutex_);
             this->queue_.push_back(Command{target, data, 1, {}, ++next_generation_});
         }
 
         void FastconController::send_discovery_round_()
         {
-            this->heartbeat_seen_ = false;
             this->discovery_adv_duration_ = this->adv_duration_;
             if (++this->discovery_sequence_ == 255)
                 this->discovery_sequence_ = 1;
@@ -473,25 +456,6 @@ namespace esphome
                 this->queue_discovery_(DISCOVERY_QUEUE_KEY,
                     encode_discovery_command(0, this->discovery_sequence_, std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff));
             }
-            else if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
-            {
-                // Keep boot-window reclaim reachable throughout the long search.
-                // This extra WAKE is not a second group probe for the candidate.
-                this->recovery_wake_round_ = this->discovery_.candidate % 4 == 0 && !this->recovery_wake_sent_;
-                if (this->recovery_wake_round_)
-                {
-                    this->recovery_wake_sent_ = true;
-                    this->discovery_adv_duration_ = std::max<uint16_t>(100, this->adv_duration_);
-                    this->queue_discovery_(DISCOVERY_QUEUE_KEY,
-                        encode_discovery_command(0, this->discovery_sequence_, std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff));
-                    return;
-                }
-                // All-bulbs ON at full brightness, preserving color. Only the matching
-                // key has a visible effect. No per-light sweep of the keyspace.
-                const auto key = app_mesh_key(this->discovery_.candidate);
-                this->queue_discovery_(DISCOVERY_QUEUE_KEY,
-                    encode_discovery_command(5, this->discovery_sequence_, {0x43, 0x2a, 0xa8, 0, 0xff}, key, key[3]));
-            }
             else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
                 this->enumeration_seen_ = {};
@@ -528,7 +492,9 @@ namespace esphome
             }
             else
             {
-                ESP_LOGW(TAG, "No bulbs confirmed. See README 'Finding Your Mesh Key' (ADB fallback): "
+                ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed; no automatic key recovery. "
+                              "For a fresh factory window use Clear Pairing, then power-cycle intended bulbs. "
+                              "See README 'Finding Your Mesh Key' (ADB fallback): "
                               "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
                               "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");
                 ESP_LOGW(TAG, "adb logcat | { grep -m 1 -o 'jyq_helper: .* payload:.\\{24\\},[[:space:]]*key:[[:space:]]*.\\{8\\}' | "
@@ -539,6 +505,11 @@ namespace esphome
 
         void FastconController::finish_factory_phase_()
         {
+            // Do not retry queued provisioning after the deadline. An advertisement
+            // already on air is allowed to stop through the normal radio handoff.
+            this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
+            ESP_LOGI(TAG, "Factory discovery session ended: %u claimed, %u pending; no automatic key recovery",
+                     this->claimed_count_(), this->discovery_.count - this->claimed_count_());
             if (this->claimed_count_() != 0)
                 this->finish_discovery_();
             else if (this->discovery_.count != 0)
@@ -549,10 +520,7 @@ namespace esphome
             }
             else
             {
-                this->discovery_.phase = DiscoveryPhase::RECOVERY;
-                if (!this->save_discovery_())
-                    this->discovery_failed_ = true;
-                ESP_LOGI(TAG, "Recovering app key: one all-bulbs ON probe per key, progress %u/10000", this->discovery_.candidate);
+                this->finish_discovery_();
             }
         }
 
@@ -562,31 +530,6 @@ namespace esphome
             {
                 if (this->claimed_count_() >= this->max_lights_ || millis() - this->discovery_started_ >= this->scan_timeout_ms_)
                     this->finish_factory_phase_();
-            }
-            else if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
-            {
-                if (this->heartbeat_seen_)
-                {
-                    this->discovery_.key = this->mesh_key_;
-                    this->discovery_.key_known = 1;
-                    this->discovery_.phase = DiscoveryPhase::ENUMERATE;
-                    this->mesh_key_confirmed_ = false;
-                    this->probe_id_ = 1;
-                    if (!this->save_discovery_())
-                        this->discovery_failed_ = true;
-                }
-                else if (!this->recovery_wake_round_)
-                {
-                    this->discovery_.candidate++;
-                    this->recovery_wake_sent_ = false;
-                    // Checkpoint every 50 keys, not every packet: bound flash wear.
-                    if (this->discovery_.candidate % 50 == 0 && !this->save_discovery_())
-                        this->discovery_failed_ = true;
-                    if (this->discovery_.candidate % 500 == 0)
-                        ESP_LOGI(TAG, "App-key recovery progress: %u/10000", this->discovery_.candidate);
-                    if (this->discovery_.candidate == 10000)
-                        this->finish_discovery_();
-                }
             }
             else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
@@ -619,18 +562,7 @@ namespace esphome
                     return;
                 if (++this->probe_id_ > 16 || this->claimed_count_() >= this->max_lights_)
                 {
-                    if (!this->mesh_key_confirmed_ && this->claimed_count_() == 0 &&
-                        !this->discovery_.runtime_override && this->discovery_.candidate < 9999)
-                    {
-                        // Checksum-only accidental key match: no address answered it.
-                        this->discovery_.candidate++;
-                        this->discovery_.phase = DiscoveryPhase::RECOVERY;
-                        this->discovery_.key_known = 0;
-                        if (!this->save_discovery_())
-                            this->discovery_failed_ = true;
-                    }
-                    else
-                        this->finish_discovery_();
+                    this->finish_discovery_();
                 }
             }
         }
@@ -645,7 +577,7 @@ namespace esphome
             if (!this->discovery_stopped_ && this->discovery_.phase == DiscoveryPhase::FACTORY &&
                 now - this->discovery_started_ >= this->scan_timeout_ms_)
             {
-                // A factory advertisement/listen cannot count as a recovery probe.
+                // Finish the current scan without starting another provisioning round.
                 if (this->discovery_io_ == DiscoveryIO::DRAIN || this->discovery_io_ == DiscoveryIO::SCAN ||
                     this->discovery_io_ == DiscoveryIO::STOPPING)
                     this->restart_discovery_ = true;
@@ -655,7 +587,8 @@ namespace esphome
                 this->finish_factory_phase_();
             }
             if (this->discovery_failed_ && (this->discovery_stopped_ ||
-                this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::FAILED))
+                this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::FAILED ||
+                this->discovery_.phase == DiscoveryPhase::RETAINED))
             {
                 if (!this->failure_reported_)
                 {
@@ -674,14 +607,15 @@ namespace esphome
                         this->discovery_retry_started_ = now;
                 }
             }
-            if (this->discovery_.phase == DiscoveryPhase::DONE && !this->discovery_stopped_ &&
-                this->claimed_count_() > 0)
+            if ((this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED) &&
+                !this->discovery_stopped_ && this->claimed_count_() > 0)
             {
-                // DONE skips command rounds: briefly listen for bulb telemetry, then rest.
+                // Inactive provisioning: briefly listen for saved bulb telemetry, then rest.
                 switch (this->discovery_io_)
                 {
                 case DiscoveryIO::SEND:
                 case DiscoveryIO::DRAIN:
+                    this->restart_discovery_ = false;
                     this->discovery_io_ = DiscoveryIO::REST;
                     this->discovery_io_started_ = now;
                     break;
@@ -714,6 +648,7 @@ namespace esphome
                 case DiscoveryIO::STOPPING:
                     if (this->scan_finished_ || now - this->discovery_io_started_ > 3000)
                     {
+                        this->restart_discovery_ = false;
                         this->discovery_io_ = DiscoveryIO::REST;
                         this->discovery_io_started_ = now;
                     }
@@ -722,15 +657,18 @@ namespace esphome
                 return;
             }
             if (this->discovery_stopped_ || this->discovery_.phase == DiscoveryPhase::DONE ||
-                this->discovery_.phase == DiscoveryPhase::FAILED)
+                this->discovery_.phase == DiscoveryPhase::FAILED || this->discovery_.phase == DiscoveryPhase::RETAINED)
             {
                 if (this->discovery_io_ == DiscoveryIO::SCAN)
                 {
                     this->tracker_->stop_scan();
                     this->discovery_io_ = DiscoveryIO::STOPPING;
                 }
-                else if (this->discovery_io_ == DiscoveryIO::STOPPING && this->scan_finished_)
+                else if (this->discovery_io_ != DiscoveryIO::STOPPING || this->scan_finished_)
+                {
+                    this->restart_discovery_ = false;
                     this->discovery_io_ = DiscoveryIO::REST;
+                }
                 return;
             }
             if (this->discovery_failed_)

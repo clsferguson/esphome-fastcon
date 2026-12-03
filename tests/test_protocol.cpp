@@ -52,7 +52,8 @@ int main()
     heartbeat.resize(15);
     assert(!decode_heartbeat(heartbeat, key, id));
 
-    // Captured flood-light layout: byte 2 contains the light number, not key[3].
+    // Legacy community-layout synthetic vector: byte 2 repeats the number, not key[3].
+    // It is not a verified independent-status hardware capture.
     std::vector<uint8_t> flood_heartbeat{0x30, 0x80, 0x02, 0x7e, 0x74, 0x02, 0x00, 0x04,
                                          0x04, 0x35, 0x0a, 0x0f, 0, 0, 0, 0};
     for (size_t i = 0; i < flood_heartbeat.size(); i++)

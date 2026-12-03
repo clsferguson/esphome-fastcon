@@ -117,6 +117,7 @@ namespace esphome
             for (size_t i = 0; i < body.size(); i++)
                 body[i] = encoded[i] ^ (i < 4 ? DEFAULT_ENCRYPT_KEY[i] : key[(i - 4) & 3]);
             const uint8_t type = (body[0] >> 4) & 7;
+            // All type-5 CONTROL and all forward-set frames are ineligible.
             if (type != 3 || (body[0] & 0x8f) != 0 ||
                 (body[4] & 0x0f) != 4 || body[5] == 0 ||
                 (body[2] != key[3] && body[2] != body[5]))
@@ -127,6 +128,8 @@ namespace esphome
                     checksum += body[i];
             if (checksum != body[3])
                 return false;
+            if (body[4] != 0x34 && body[4] != 0x74)
+                return false; // only the documented synthetic state-bearing lengths
             light_id = body[5];
             state = body[6];
             return true;
@@ -134,29 +137,10 @@ namespace esphome
 
         bool decode_heartbeat(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key, uint8_t &light_id)
         {
-            std::vector<uint8_t> encoded;
-            if (!heartbeat_body(frame, encoded))
-                return false;
-            std::array<uint8_t, 16> body{};
-            for (size_t i = 0; i < body.size(); i++)
-                body[i] = encoded[i] ^ (i < 4 ? DEFAULT_ENCRYPT_KEY[i] : key[(i - 4) & 3]);
-            const uint8_t type = (body[0] >> 4) & 7;
-            // Fail closed: type 5 is CONTROL, even if a relay clears forward.
-            // Only non-forwarded type 3 / opcode 4 is independent status.
-            // Reference byte 2 is key[3]; some layouts repeat the light number.
-            // This synthetic status contract is NOT cryptographic authentication.
-            if (type != 3 || (body[0] & 0x8f) != 0 ||
-                (body[4] & 0x0f) != 4 || body[5] == 0 ||
-                (body[2] != key[3] && body[2] != body[5]))
-                return false;
-            uint8_t checksum = 0;
-            for (size_t i = 0; i < body.size(); i++)
-                if (i != 3)
-                    checksum += body[i];
-            if (checksum != body[3])
-                return false;
-            light_id = body[5];
-            return true;
+            // Ownership and telemetry share strict independent-status eligibility.
+            // Neither checksum-only packets nor CONTROL (forwarded or not) qualify.
+            uint8_t state = 0;
+            return decode_heartbeat_state(frame, key, light_id, state);
         }
 
         std::vector<uint8_t> encode_discovery_command(uint8_t type, uint8_t sequence, const std::vector<uint8_t> &data,

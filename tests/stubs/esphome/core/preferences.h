@@ -8,6 +8,8 @@
 namespace esphome {
 inline std::map<uint32_t, std::vector<uint8_t>> test_preferences;
 inline bool test_storage_ok = true;
+inline uint32_t test_fail_save_key = 0; // isolated backend-save failure; sync may still succeed
+inline int test_sync_fail_after = -1; // fail once after this many successful sync calls
 inline bool test_fail_done_save = false;
 inline std::vector<uint8_t> test_before_done_save;
 inline bool test_preferences_loaded = [] {
@@ -49,7 +51,7 @@ public:
         return true;
     }
     template<typename T> bool save(const T *value) {
-        if (!test_storage_ok) return false;
+        if (!test_storage_ok || (test_fail_save_key != 0 && key == test_fail_save_key)) return false;
         const auto *bytes = reinterpret_cast<const uint8_t *>(value);
         // DiscoveryRecord phase is byte 14; fail only its terminal DONE save.
         if (key == 1 && sizeof(T) == 280 && bytes[14] == 3) {
@@ -65,7 +67,11 @@ public:
 class Preferences {
 public:
     template<typename T> ESPPreferenceObject make_preference(uint32_t key, bool) { return {key}; }
-    bool sync() { return test_storage_ok; }
+    bool sync() {
+        if (test_sync_fail_after == 0) { test_sync_fail_after = -1; return false; }
+        if (test_sync_fail_after > 0) --test_sync_fail_after;
+        return test_storage_ok;
+    }
 };
 inline Preferences preferences;
 inline Preferences *global_preferences = &preferences;

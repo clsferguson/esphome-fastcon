@@ -422,3 +422,54 @@ async def retry_pending_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
     return var
+
+ImportMeshAction = fastcon_ns.class_(
+    "ImportMeshAction", automation.Action, cg.Parented.template(FastconController)
+)
+IdentifyAction = fastcon_ns.class_(
+    "IdentifyAction", automation.Action, cg.Parented.template(FastconController)
+)
+
+
+def validate_import_ids(value):
+    ids = cv.ensure_list(cv.int_range(min=0, max=255))(value)
+    if len(ids) > 16 or len([i for i in ids if i]) != len(set(i for i in ids if i)):
+        raise cv.Invalid("light_ids has at most 16 slots and no duplicate nonzero light numbers")
+    return ids
+
+
+@automation.register_action(
+    "fastcon.import_mesh", ImportMeshAction,
+    cv.Schema({
+        cv.GenerateID(): cv.use_id(FastconController),
+        cv.Required(CONF_MESH_KEY): cv.templatable(_sensitive(validate_action_key)),
+        cv.Required("replace_existing"): cv.All(cv.boolean, cv.one_of(True)),
+        cv.Optional("light_ids", default=[]): validate_import_ids,
+    }), synchronous=True,
+)
+async def import_mesh_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    key = await cg.templatable(config[CONF_MESH_KEY], args, cg.std_string)
+    cg.add(var.set_key(key))
+    cg.add(var.set_light_ids(config["light_ids"]))
+    cg.add(var.set_replace_existing(config["replace_existing"]))
+    return var
+
+
+@automation.register_action(
+    "fastcon.identify", IdentifyAction,
+    cv.Schema({
+        cv.GenerateID(): cv.use_id(FastconController),
+        cv.Required(CONF_LIGHT_ID): cv.templatable(cv.int_range(min=1, max=255)),
+        cv.Required("acknowledge_light_on"): cv.All(cv.boolean, cv.one_of(True)),
+        cv.Optional("confirm_visible", default=False): cv.boolean,
+    }), synchronous=True,
+)
+async def identify_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    light_id = await cg.templatable(config[CONF_LIGHT_ID], args, cg.uint8)
+    cg.add(var.set_light_id(light_id))
+    cg.add(var.set_confirm_visible(config["confirm_visible"]))
+    return var

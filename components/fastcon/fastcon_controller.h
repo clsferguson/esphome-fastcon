@@ -49,6 +49,8 @@ namespace esphome
             void pair_next_bulb();
             void retry_pending();
             bool confirm_manual_bulb(uint8_t light_id);
+            bool import_mesh(const std::string &key, const std::vector<uint8_t> &light_ids, bool replace_existing);
+            bool identify_light(uint8_t light_id, bool confirm_visible = false);
             const std::string &pairing_state() const { return pairing_state_; }
             size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
             const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
@@ -190,6 +192,13 @@ namespace esphome
             uint8_t pairing_wakes_{0};
             uint8_t pairing_writes_{0};
             uint32_t pairing_started_{0};
+            bool import_listening_{false};
+            bool import_status_seen_{false};
+            bool identify_active_{false};
+            uint8_t identify_id_{0};
+            uint32_t owner_session_started_{0};
+            void expire_owner_session_();
+            void reset_owner_io_();
             bool begin_pairing_();
             bool reserve_pairing_();
             void end_pairing_(const char *state, bool warning);
@@ -366,6 +375,41 @@ namespace esphome
                 this->parent_->retry_pending();
 #endif
             }
+        };
+
+
+        template <typename... Ts>
+        class ImportMeshAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            TEMPLATABLE_VALUE(std::string, key)
+            void set_light_ids(const std::vector<uint8_t> &ids) { light_ids_ = ids; }
+            void set_replace_existing(bool replace) { replace_existing_ = replace; }
+            void play(const Ts &...x) override
+            {
+#ifdef USE_FASTCON_DISCOVERY
+                this->parent_->import_mesh(this->key_.value(x...), light_ids_, replace_existing_);
+#endif
+            }
+        protected:
+            std::vector<uint8_t> light_ids_{};
+            bool replace_existing_{false};
+        };
+
+        template <typename... Ts>
+        class IdentifyAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            TEMPLATABLE_VALUE(uint8_t, light_id)
+            void set_confirm_visible(bool confirm) { confirm_visible_ = confirm; }
+            void play(const Ts &...x) override
+            {
+#ifdef USE_FASTCON_DISCOVERY
+                this->parent_->identify_light(this->light_id_.value(x...), confirm_visible_);
+#endif
+            }
+        protected:
+            bool confirm_visible_{false};
         };
 
         // fastcon.set_group: write a group number into one bulb (a one-off setup step)

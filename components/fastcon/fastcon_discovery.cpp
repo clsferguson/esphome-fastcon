@@ -492,11 +492,23 @@ namespace esphome
             }
             else
             {
-                ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed; no automatic key recovery. "
-                              "For a fresh factory window use Clear Pairing, then power-cycle intended bulbs. "
-                              "See README 'Finding Your Mesh Key' (ADB fallback): "
-                              "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
-                              "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");
+                if (this->discovery_.runtime_override != 0)
+                {
+                    ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed under the applied key; no automatic key recovery. "
+                                  "Verify or reapply the 8-hex key (fastcon.set_mesh_key or mesh_key in configuration). "
+                                  "Clear Pairing keeps this key and only re-enumerates under it. "
+                                  "See README 'Finding Your Mesh Key' (ADB fallback): "
+                                  "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
+                                  "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");
+                }
+                else
+                {
+                    ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed; no automatic key recovery. "
+                                  "For a fresh factory window use Clear Pairing, then power-cycle intended bulbs. "
+                                  "See README 'Finding Your Mesh Key' (ADB fallback): "
+                                  "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
+                                  "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");
+                }
                 ESP_LOGW(TAG, "adb logcat | { grep -m 1 -o 'jyq_helper: .* payload:.\\{24\\},[[:space:]]*key:[[:space:]]*.\\{8\\}' | "
                               "awk '{print $NF}'; kill -2 $(pgrep -P $$ adb); }");
             }

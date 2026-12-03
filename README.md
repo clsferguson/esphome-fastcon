@@ -291,6 +291,20 @@ The controller saves **one shared mesh key** and a record for each slot: the bul
 
 These paths are for **FastCon-compatible bulbs**. If your lights were paired with brMesh/brLight, check the protocol first: the similarly named brLight app can use a different protocol, as noted above. Discovery does not add support for that other protocol.
 
+**Before either route:** Your controller must already be configured for auto-discovery (`mesh_key: auto`, one configured `slot` per light, and `esp32_ble_tracker` with `continuous: false`), as in [Flashing four lights once](#flashing-four-lights-once). Add these two template buttons to your config:
+
+```yaml
+button:
+  - platform: template
+    name: Pair next bulb
+    on_press:
+      - fastcon.pair_next_bulb
+  - platform: template
+    name: Retry pending
+    on_press:
+      - fastcon.retry_pending
+```
+
 | Situation | Action | Result |
 | --- | --- | --- |
 | Factory-new bulb, never added to an app | Pair next bulb → power on that bulb → check its DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
@@ -298,7 +312,7 @@ These paths are for **FastCon-compatible bulbs**. If your lights were paired wit
 | App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | WAKE during its boot window permits SET_KEY to replace its old key. Firmware timing still needs field validation. |
 | Whole working mesh moving to a new controller | Copy the old controller's **Mesh Key** and **Paired Lights** slot/number mapping into `fastcon.import_mesh`, with `replace_existing: true` | Keeps the bulbs' existing key; no bulb re-keying or lighting. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh). |
 | You know the key/number but not which physical bulb it is | Run [Identify](#explicit-per-light-identify-and-visible-confirmation) for that one address | Turns that address on at full brightness; you can confirm what you personally saw. |
-| A saved assignment is pending | Retry pending; power-cycle only that target if needed | Resumes one saved DID/key/number without clearing other slots. |
+| A saved assignment is pending | Retry pending; power-cycle only that target if needed. If it stays silent after `timeout_pending`, see [Identify and visible confirmation](#explicit-per-light-identify-and-visible-confirmation). | Resumes one saved DID/key/number without clearing other slots. |
 | You deliberately want to start over | [Clear Pairing](#inspecting-and-clearing-pairing-state) | Clears controller mappings, then opens a factory window or re-enumerates under an override key. Does **not** erase bulb NVRAM. |
 
 #### Factory-new bulbs (never in any app)
@@ -307,19 +321,20 @@ These paths are for **FastCon-compatible bulbs**. If your lights were paired wit
 2. **Power the bulb on, or power-cycle it**, so it advertises its factory identity. Power-cycle only the intended bulb.
 3. Watch **Pairing State** change from `searching` to `confirm_target`, followed by the staged **six-byte factory DID**. Check that only one DID is staged.
 4. Press **Pair next bulb again**. This second press is your explicit confirmation of the target, not a second search. The controller reserves a slot/light number and saves the pending record **before** sending SET_KEY to install its shared key.
-5. Eligible independent status under that key at the saved number produces `success` and binds the slot. **Repeat for each bulb.** Without confirmation, the record stays pending: use Retry pending, not a reboot or Clear Pairing.
+5. Eligible independent status under that key at the saved number produces `success` and binds the slot. Without confirmation, the record stays pending: use Retry pending, not a reboot or Clear Pairing.
+6. If the session ends `timeout_pending` and the bulb stays silent, the pending record is not proof that SET_KEY reached it. A bulb can stay silent even after adopting the key; retrying cannot manufacture independent status. As a manual alternative, run [Identify](#explicit-per-light-identify-and-visible-confirmation) on its reserved light number, personally watch for the visible change, then confirm that same address within 30 seconds to record **MANUAL** confirmation. Do not confirm an unseen change. **Repeat for each bulb.**
 
 Two candidates mean ambiguity, not permission to pair both. See [Pair next bulb](#pair-next-bulb-additive-explicit-owner-session) for deadlines, cancellation, pending outcomes and the still-unvalidated radio confirmation requirements.
 
 #### Bulbs already paired to someone's app — two routes
 
-**Route A — QUIET takeover: keep the app's current key.** Find it using [Finding Your Mesh Key (Fallback)](#finding-your-mesh-key-fallback), then note the light numbers: the app normally numbers bulbs in the order added, **1, 2, 3, …**. Configure `fastcon.import_mesh` with that key, the numbers in slot order as `light_ids`, and **`replace_existing: true`**; use the [Quiet transfer example](#quiet-transfer-of-an-existing-working-mesh). Import sends **zero radio commands**: nothing lights up, and no bulb key changes. If you know only the key, omit `light_ids`; the controller listens passively for 30 seconds, but quiet bulbs may reveal nothing.
+**Route A — QUIET takeover: keep the app's current key.** Find it using [Finding Your Mesh Key (Fallback)](#finding-your-mesh-key-fallback), then note the light numbers: the app normally numbers bulbs in the order added, **1, 2, 3, …**. Configure `fastcon.import_mesh` with that key, the numbers in slot order as `light_ids`, and **`replace_existing: true`**; use the [Quiet transfer example](#quiet-transfer-of-an-existing-working-mesh). The key must already be installed in these bulbs — import does not install it. Import sends **zero radio commands**: nothing lights up, and no bulb key changes. If you know only the key, omit `light_ids`; the controller listens passively for 30 seconds, but quiet bulbs may reveal nothing.
 
 The app **rotates its mesh key on add/room changes** ([AdysTech's protocol reference](https://github.com/AdysTech/br-mesh-controller/blob/main/protocol.md), §2.7). An imported key stays valid only while the app stops touching/re-keying that mesh. Close the app after extracting the key and avoid re-adding or re-grouping those bulbs in it afterwards. Import replaces the controller's existing key/mappings; it is not an additive operation.
 
-**Route B — RE-PAIR the bulb to the controller: replace its saved key.** The same reference (§2.9) describes a short pairing window on **every power-on**. WAKE heard during that window allows a following SET_KEY to replace the saved key. There is **no physical reset switch** on those bulbs; a plain reboot **without WAKE keeps the old key**.
+**Route B — RE-PAIR the bulb to the controller: replace its saved key.** The same reference (§2.9) describes a short pairing window on **every power-on**. WAKE heard during that window allows a following SET_KEY to replace the saved key. If your bulb has a documented physical reset, that works too; on the reference bulbs there is no such switch, and a plain reboot **without WAKE keeps the old key**.
 
-Keep the app closed, press **Pair next bulb**, then **power-cycle only that bulb**. Follow the factory-new steps above: wait for `confirm_target`, check its DID, then press Pair next bulb again. This uses the controller's shared key instead of the app's key; you do not need to extract the old key. The boot window's timing depends on bulb firmware and **still needs field validation**. If you miss it, the bounded session ends and returns to operational idle — **no background key sweep or automatic retry**. Read the retained outcome and use Retry pending if a record was reserved; otherwise start a new session when ready.
+Keep the app closed, press **Pair next bulb**, then **power-cycle only that bulb**. Follow the factory-new steps above: wait for `confirm_target`, check its DID, then press Pair next bulb again. This uses the controller's shared key instead of the app's key; you do not need to extract the old key. The boot window's timing depends on bulb firmware and **still needs field validation**. If you miss it, the bounded session ends and returns to operational idle — **no background key sweep or automatic retry**. Read the retained outcome and use Retry pending if a record was reserved; otherwise start a new session when ready. If it stays silent after `timeout_pending`, the pending record does not prove SET_KEY arrived: use the manual [Identify alternative](#explicit-per-light-identify-and-visible-confirmation) on its reserved address, confirming within 30 seconds only after personally seeing the intended change.
 
 ### Flashing four lights once
 

@@ -570,20 +570,34 @@ namespace esphome
             return 0;
         }
 
-        void FastconController::confirm_bulb_(uint8_t index)
+        bool FastconController::confirm_manual_bulb(uint8_t light_id)
+        {
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return false;
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (this->discovery_.bulbs[i].light_id == light_id)
+                {
+                    this->confirm_bulb_(i, 2);
+                    return this->discovery_.bulbs[i].claimed != 0;
+                }
+            return false;
+        }
+
+        void FastconController::confirm_bulb_(uint8_t index, uint8_t confirmation)
         {
             auto &bulb = this->discovery_.bulbs[index];
             if (bulb.claimed)
                 return;
-            bulb.claimed = 1;
+            const auto previous = this->discovery_;
+            bulb.claimed = confirmation;
             this->discovery_.key_known = 1;
             if (!this->save_discovery_())
             {
-                bulb.claimed = 0;
+                this->discovery_ = previous;
                 this->discovery_failed_ = true;
                 return;
             }
-            this->mesh_key_confirmed_ = true;
+            this->mesh_key_confirmed_ = confirmation == 1;
             ESP_LOGI(TAG, "Discovered light_id=%u mesh_key=%02X%02X%02X%02X", bulb.light_id,
                      this->mesh_key_[0], this->mesh_key_[1], this->mesh_key_[2], this->mesh_key_[3]);
             this->bind_slots_();
@@ -648,12 +662,6 @@ namespace esphome
                 if (!decode_heartbeat(frame, key, id))
                     continue;
                 handled = true;
-                uint8_t state = 0;
-                uint8_t state_id = 0;
-                if (decode_heartbeat_state(frame, key, state_id, state) && state_id == id)
-                    for (auto *light : this->lights_)
-                        if (light->get_light_id() == id)
-                            light->adopt_radio_state(state);
                 if (this->pairing_active_)
                 {
                     // Number + saved key identify the reserved target. A shared MAC
@@ -681,7 +689,8 @@ namespace esphome
                         this->enumeration_macs_[id - 1] = device.address_uint64();
                     }
                 }
-                else if (this->discovery_.phase == DiscoveryPhase::FACTORY)
+                else if (this->discovery_.phase == DiscoveryPhase::FACTORY ||
+                         this->discovery_.phase == DiscoveryPhase::RETAINED)
                 {
                     for (uint8_t i = 0; i < this->discovery_.count; i++)
                     {
@@ -702,6 +711,12 @@ namespace esphome
                         }
                     }
                 }
+                uint8_t state = 0;
+                uint8_t state_id = 0;
+                if (decode_heartbeat_state(frame, key, state_id, state) && state_id == id)
+                    for (auto *light : this->lights_)
+                        if (light->get_light_id() == id)
+                            light->adopt_radio_state(state);
             }
             return handled;
         }

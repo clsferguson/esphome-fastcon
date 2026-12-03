@@ -22,7 +22,7 @@ public:
 
 static std::vector<uint8_t> state_heartbeat(const std::array<uint8_t, 4> &key, uint8_t id, uint8_t value)
 {
-    std::vector<uint8_t> frame{0x50, 1, id, 0, 0x22, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> frame{0x30, 1, id, 0, 0x34, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint8_t checksum = 0;
     for (auto byte : frame) checksum += byte;
     frame[3] = checksum;
@@ -89,12 +89,12 @@ static void test_explicit_on_air_state()
     controller.register_light(&bulb);
     esp32_ble_tracker::ESPBTDevice device;
     device.mac = 0x112233445566;
-    device.manufacturers.push_back({{0xfff0}, encode_discovery_command(5, 1, {0x22, 2, 0xff}, key, key[3])});
+    device.manufacturers.push_back({{0xfff0}, encode_discovery_command(3, 1, {0x34, 2, 0xff}, key, key[3])});
     assert(controller.parse_device(device));
     assert(state.current_values.is_on() && state.current_values.get_brightness() == 1.0f);
     bulb.write_state(&state);
     assert(controller.is_queue_empty());
-    device.manufacturers[0].data = encode_discovery_command(5, 2, {0x22, 2, 0xbf}, key, key[3]);
+    device.manufacturers[0].data = encode_discovery_command(3, 2, {0x34, 2, 0xbf}, key, key[3]);
     assert(controller.parse_device(device));
     assert(state.current_values.get_brightness() < 1.0f);
     bulb.write_state(&state);
@@ -107,7 +107,7 @@ static void test_explicit_on_air_state()
         device.manufacturers[0].data[offset] ^= 1;
     }
     device.mac = 0xaabbccddeeff;
-    device.manufacturers[0].data = encode_discovery_command(5, 3, {0x22, 2, 0xff}, key, key[3]);
+    device.manufacturers[0].data = encode_discovery_command(3, 3, {0x34, 2, 0xff}, key, key[3]);
     assert(!controller.parse_device(device));
     assert(state.current_values.get_brightness() == brightness);
     assert(controller.is_queue_empty());

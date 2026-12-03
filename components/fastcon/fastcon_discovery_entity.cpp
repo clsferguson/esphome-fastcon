@@ -18,10 +18,10 @@ namespace esphome
                 known |= byte != 0;
             if (known)
                 snprintf(line, sizeof(line), "%u: %02x:%02x:%02x:%02x:%02x:%02x (%s)", (unsigned) bulb.light_id,
-                         did[5], did[4], did[3], did[2], did[1], did[0], bulb.claimed != 0 ? "claimed" : "pending");
+                         did[5], did[4], did[3], did[2], did[1], did[0], bulb.claimed == 2 ? "manual" : bulb.claimed != 0 ? "claimed" : "pending");
             else
                 snprintf(line, sizeof(line), "%u: identity unknown (%s)", (unsigned) bulb.light_id,
-                         bulb.claimed != 0 ? "claimed" : "pending");
+                         bulb.claimed == 2 ? "manual" : bulb.claimed != 0 ? "claimed" : "pending");
             return line;
         }
 

@@ -3207,10 +3207,162 @@ static void test_manual_confirmation()
     assert(reboot.discovery_.bulbs[0].claimed==2 && reboot.discovery_.key==saved.key);
 }
 
+
+template<class T> static auto quiet_import(T &c,const std::string &key,const std::vector<uint8_t> &ids,bool replace=true,int=0)
+ -> decltype(c.import_mesh(key,ids,replace)) { return c.import_mesh(key,ids,replace); }
+[[maybe_unused]] static bool quiet_import(FastconController &,const std::string &,const std::vector<uint8_t> &,bool=true) { return false; }
+template<class T> static auto identify(T &c,uint8_t id,bool confirm=false,int=0)
+ -> decltype(c.identify_light(id,confirm)) { return c.identify_light(id,confirm); }
+[[maybe_unused]] static bool identify(FastconController &,uint8_t,bool=false) { return false; }
+static void test_quiet_import_known()
+{
+    const auto old=pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    FastconLight a(0),b(0),d(0),e(0); std::vector<FastconLight*> lights{&a,&b,&d,&e};
+    for(unsigned i=0;i<4;i++) { lights[i]->set_slot(i+1); lights[i]->set_controller(&c); c.register_light(lights[i]); }
+    pair_boot(c,t);
+    assert(!quiet_import(c,"5E367BC4",{1,2,3,4},false)); // explicit replacement authorization
+    assert(c.queueCommand(4,c.single_control(4,{0xff}))); // stale old-key traffic is cancelled only on success
+    assert(quiet_import(c,"5E367BC4",{1,2,3,4}));
+    const auto key=DEFAULT_ENCRYPT_KEY;
+    assert(c.mesh_key_==key && c.discovery_.key==key && c.ready());
+    for(unsigned i=0;i<4;i++) {
+        assert(std::memcmp(&old.bulbs[i],&c.discovery_.bulbs[i],sizeof(DiscoveredBulb))==0);
+        assert(lights[i]->get_light_id()==i+1);
+    }
+    pair_tick(c,t,60000);
+    assert(test_advertisements.empty() && c.is_queue_empty());
+    assert(c.queueCommand(3,c.single_control(3,{0xff})));
+    pair_tick(c,t,1000);
+    assert(test_advertisements.size()==1);
+    const auto body=pair_body(test_advertisements.back(),key);
+    assert(body[4]==0x22 && body[5]==3 && body[6]==0xff && body[2]==key[3]);
+    DiscoveryRecord saved{}; assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.key==key && saved.count==4);
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    assert(reboot.mesh_key_==key && reboot.discovery_.bulbs[3].light_id==4);
+}
+static void test_quiet_import_failure()
+{
+    const auto old=pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(c.queueCommand(2,c.single_control(2,{0xff})));
+    const auto data=c.queue_.front().data;
+    FastconLight slot(0); slot.set_slot(4); slot.set_controller(&c); c.register_light(&slot); slot.bind_slot(4);
+    for(const std::string bad:{"-0000001","0x123456","1234_567","3132333g"})
+        assert(!quiet_import(c,bad,{1,2,3,4}));
+    assert(!quiet_import(c,"5E367BC4",{1,1}));
+    assert(!quiet_import(c,"5E367BC4",{1,2,3,4,5}));
+    test_storage_ok=false;
+    assert(!quiet_import(c,"5E367BC4",{1,2,3,4})); test_storage_ok=true;
+    test_fail_save_key=1;
+    assert(!quiet_import(c,"5E367BC4",{1,2,3,4}));
+    test_fail_save_key=0;
+    for (int fail_after : {0,1}) {
+        test_sync_fail_after=fail_after;
+        assert(!quiet_import(c,"5E367BC4",{1,2,3,4}));
+        test_sync_fail_after=-1;
+        pair_stable(old,c);
+        DiscoveryRecord durable{};
+        assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&durable));
+        assert(durable.key==old.key && durable.bulbs[3].light_id==4);
+    }
+    pair_stable(old,c); assert(c.ready() && c.queue_.size()==1 && c.queue_.front().data==data);
+    assert(slot.get_light_id()==4 && slot.is_linked());
+    DiscoveryRecord saved{}; assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.key==old.key && saved.bulbs[3].light_id==4);
+    pair_tick(c,t,1000); assert(test_advertisements.size()==1);
+}
+static void test_quiet_import_listen(bool status)
+{
+    pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(quiet_import(c,"31323334",{}));
+    assert(pair_state(c)=="import_listening");
+    pair_tick(c,t,31000,status?std::vector<std::vector<uint8_t>>{independent_status(c.mesh_key_,7,0xbf)}:
+                            std::vector<std::vector<uint8_t>>{c.single_control(1,{0xff})});
+    assert(test_advertisements.empty() && c.is_queue_empty() && t.starts>0);
+    assert(pair_state(c)==(status?"import_listen_verified":"import_listen_inconclusive"));
+    assert(c.discovery_.count==(status?1:0));
+    if(status) assert(c.discovery_.bulbs[0].light_id==7 && c.discovery_.bulbs[0].claimed==1);
+    const auto scans=t.starts; pair_tick(c,t,60000);
+    assert(test_advertisements.empty()); if(!status) assert(t.starts==scans);
+}
+static void test_identify_confirmation(bool status)
+{
+    pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(!identify(c,1,true)); // cannot confirm without an explicit identify session
+    assert(!identify(c,0));
+    assert(identify(c,1));
+    assert(pair_state(c)=="identify_will_light_selected_address");
+    assert(c.queue_.size()==1);
+    const auto echo=c.queue_.front().data;
+    pair_tick(c,t,1500,{echo});
+    assert(test_advertisements.size()==1 && !c.discovery_.bulbs[0].claimed);
+    const auto body=pair_body(test_advertisements.front());
+    assert(((body[0]>>4)&7)==5 && body[4]==0x22 && body[5]==1 && body[6]==0xff);
+    assert(!identify(c,2,true)); // different address cannot confirm selected address
+    if(status) pair_tick(c,t,1000,{independent_status(c.mesh_key_,1,0xff)});
+    else assert(identify(c,1,true));
+    assert(c.discovery_.bulbs[0].claimed==(status?1:2));
+    assert(pair_state(c)==(status?"identify_verified":"identify_manual"));
+    DiscoveryRecord saved{}; assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.bulbs[0].claimed==(status?1:2));
+    pair_tick(c,t,31000); assert(test_advertisements.size()==1);
+}
+static void test_identify_timeout()
+{
+    pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(identify(c,1)); pair_tick(c,t,31000);
+    assert(pair_state(c)=="identify_inconclusive" && !c.discovery_.bulbs[0].claimed);
+    assert(!identify(c,1,true));
+    assert(test_advertisements.size()==1);
+    // Import blocks unsafe session replacement and respects the radio interlock.
+    c.adv_state_=TestController::AdvertiseState::RADIO_UNKNOWN;
+    assert(!quiet_import(c,"5E367BC4",{1}) && !identify(c,1));
+}
+
+
+static void test_import_sparse_identify()
+{
+    pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(quiet_import(c,"31323334",{0,8,0,9}));
+    assert(c.discovery_.bulbs[1].light_id==8 && c.discovery_.bulbs[1].claimed==3);
+    assert(c.discovery_.bulbs[0].light_id==0 && c.discovery_.bulbs[3].light_id==9);
+    pair_tick(c,t,31000); assert(pair_state(c)=="import_listen_inconclusive" && test_advertisements.empty());
+    // Unknown slots are not pending DID assignments and cannot cause an address-zero retry.
+    c.retry_pending(); assert(pair_state(c)=="no_pending" && c.is_queue_empty());
+    assert(identify(c,8)); pair_tick(c,t,1000,{independent_status(c.mesh_key_,8,0xbf)});
+    assert(c.discovery_.bulbs[1].claimed==1 && pair_state(c)=="identify_verified");
+    pair_tick(c,t,1000);
+    assert(identify(c,7)); pair_tick(c,t,1000);
+    assert(identify(c,7,true));
+    assert(c.discovery_.bulbs[0].light_id==7 && c.discovery_.bulbs[0].claimed==2);
+    assert(test_advertisements.size()==2);
+}
+
+
+static void test_independent_status_shape()
+{
+    pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.discovery_.phase=DiscoveryPhase::FACTORY; c.discovery_io_=TestController::DiscoveryIO::SCAN;
+    // A checksum and opcode nibble without the status payload length is not ownership.
+    for (const uint8_t opcode : {0x04,0x14,0xf4})
+        for (unsigned n=0;n<3;n++)
+            receive(c,encode_discovery_command(3,7,{opcode,1,0xff},c.mesh_key_,c.mesh_key_[3]),42);
+    assert(!c.discovery_.bulbs[0].claimed && !c.mesh_key_confirmed_);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
         const std::string test(argv[1]);
+        if (test == "import-sparse-identify") { test_import_sparse_identify(); return 0; }
+        if (test == "status-shape") { test_independent_status_shape(); return 0; }
+        if (test == "import-known") { test_quiet_import_known(); return 0; }
+        if (test == "import-failure") { test_quiet_import_failure(); return 0; }
+        if (test == "import-listen") { test_quiet_import_listen(false); return 0; }
+        if (test == "import-status") { test_quiet_import_listen(true); return 0; }
+        if (test == "identify-manual") { test_identify_confirmation(false); return 0; }
+        if (test == "identify-status") { test_identify_confirmation(true); return 0; }
+        if (test == "identify-timeout") { test_identify_timeout(); return 0; }
         if (test == "manual-confirmation") { test_manual_confirmation(); return 0; }
         if (test == "relay-on") { test_relay_exclusion(0); return 0; }
         if (test == "relay-off") { test_relay_exclusion(1); return 0; }
@@ -3218,6 +3370,11 @@ int main(int argc, char **argv)
         if (test == "independent-confirmation") { test_independent_confirmation(); return 0; }
         if (test == "checksum-not-ownership") { test_checksum_not_ownership(); return 0; }
     } else {
+        test_independent_status_shape();
+        test_import_sparse_identify();
+        test_quiet_import_known(); test_quiet_import_failure();
+        test_quiet_import_listen(false); test_quiet_import_listen(true);
+        test_identify_confirmation(false); test_identify_confirmation(true); test_identify_timeout();
         test_manual_confirmation();
         test_relay_exclusion(0); test_relay_exclusion(1); test_relay_exclusion(2);
         test_independent_confirmation(); test_checksum_not_ownership();

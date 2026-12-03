@@ -155,8 +155,8 @@ class DiscoveryConfigTest(unittest.TestCase):
         for entry in config["light"]:
             entry["controller_id"] = "my_bridge"
         for button in config["button"][1:]:
-            action = button["on_press"][0]
-            button["on_press"][0] = {action: {"id": "my_bridge"}}
+            action, options = next(iter(button["on_press"][0].items())) if isinstance(button["on_press"][0], dict) else (button["on_press"][0], {})
+            button["on_press"][0] = {action: {**(options or {}), "id": "my_bridge"}}
         self.validate(config, True)
 
     def test_pairing_action_rejects_unknown_options(self):
@@ -171,6 +171,58 @@ class DiscoveryConfigTest(unittest.TestCase):
                 config = copy.deepcopy(BASE)
                 config["button"][0]["on_press"][0]["fastcon.set_mesh_key"]["mesh_key"] = key
                 self.validate(config, False)
+
+
+
+    def test_import_default_action(self):
+        self.validate(copy.deepcopy(BASE), True, "fastcon.import_mesh")
+
+    def test_import_requires_deliberate_replacement(self):
+        for replacement in (None, False):
+            config = copy.deepcopy(BASE)
+            options = config["button"][3]["on_press"][0]["fastcon.import_mesh"]
+            if replacement is None:
+                del options["replace_existing"]
+            else:
+                options["replace_existing"] = replacement
+            self.validate(config, False)
+
+    def test_import_mapping_validation(self):
+        for ids in ([1, 1], [256], [-1], list(range(1, 18))):
+            config = copy.deepcopy(BASE)
+            config["button"][3]["on_press"][0]["fastcon.import_mesh"]["light_ids"] = ids
+            self.validate(config, False)
+
+    def test_import_unknown_ids(self):
+        for ids in ([], [0, 2, 0, 4]):
+            config = copy.deepcopy(BASE)
+            config["button"][3]["on_press"][0]["fastcon.import_mesh"]["light_ids"] = ids
+            self.validate(config, True)
+
+    def test_import_strict_key(self):
+        for key in ("1234_567", "-0000001", "3132333g"):
+            config = copy.deepcopy(BASE)
+            config["button"][3]["on_press"][0]["fastcon.import_mesh"]["mesh_key"] = key
+            self.validate(config, False, "eight hexadecimal")
+
+    def test_identify_requires_warning_acknowledgement(self):
+        for acknowledgement in (None, False):
+            config = copy.deepcopy(BASE)
+            options = config["button"][4]["on_press"][0]["fastcon.identify"]
+            if acknowledgement is None:
+                del options["acknowledge_light_on"]
+            else:
+                options["acknowledge_light_on"] = acknowledgement
+            self.validate(config, False)
+
+    def test_identify_address_bounds(self):
+        for number in (0, 256, -1):
+            config = copy.deepcopy(BASE)
+            config["button"][4]["on_press"][0]["fastcon.identify"]["light_id"] = number
+            self.validate(config, False)
+
+    def test_identify_manual_confirmation(self):
+        self.validate(copy.deepcopy(BASE), True, "confirm_visible: true")
 
 
 if __name__ == "__main__":

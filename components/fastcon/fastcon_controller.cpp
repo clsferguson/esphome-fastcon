@@ -384,6 +384,7 @@ namespace esphome
         void FastconController::loop()
         {
 #ifdef USE_FASTCON_DISCOVERY
+            this->expire_owner_session_();
             // Session lifetime includes disabled BLE and the unknown-radio interlock.
             // Ending only drops queued work; it never starts/stops the radio here.
             if (this->pairing_active_ && this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)

@@ -56,3 +56,23 @@ button:
     name: Retry pending
     on_press:
       - fastcon.retry_pending
+  - platform: template
+    name: "Import mesh - REPLACE saved key and mappings"
+    on_press:
+      - fastcon.import_mesh:
+          mesh_key: "31323334" # Synthetic example; replace with old controller's Mesh Key.
+          replace_existing: true
+          light_ids: [1, 2, 3, 4] # Old Paired Lights numbers in slot order.
+  - platform: template
+    name: "Identify address 1 - WILL TURN ON"
+    on_press:
+      - fastcon.identify:
+          light_id: 1
+          acknowledge_light_on: true
+  - platform: template
+    name: "Confirm visible result at address 1"
+    on_press:
+      - fastcon.identify:
+          light_id: 1
+          acknowledge_light_on: true
+          confirm_visible: true

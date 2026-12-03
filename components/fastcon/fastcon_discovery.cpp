@@ -44,14 +44,13 @@ namespace esphome
             return true;
         }
 
-        bool FastconController::apply_mesh_key(const std::string &text)
+        static bool parse_mesh_key(const std::string &text, std::array<uint8_t, 4> &key)
         {
             if (text.size() != 8)
             {
                 ESP_LOGW(TAG, "Runtime mesh key must contain exactly eight hexadecimal characters");
                 return false;
             }
-            std::array<uint8_t, 4> key{};
             for (size_t i = 0; i < text.size(); i++)
             {
                 const char c = text[i];
@@ -65,8 +64,16 @@ namespace esphome
                 }
                 key[i / 2] = (key[i / 2] << 4) | digit;
             }
+            return true;
+        }
+
+        bool FastconController::apply_mesh_key(const std::string &text)
+        {
+            std::array<uint8_t, 4> key{};
+            if (!parse_mesh_key(text, key))
+                return false;
 #ifdef USE_FASTCON_DISCOVERY
-            if (this->pairing_active_)
+            if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
             {
                 ESP_LOGW(TAG, "Cancel pair-next before replacing the mesh key");
                 return false;
@@ -132,6 +139,202 @@ namespace esphome
         static constexpr uint32_t DISCOVERY_RETRY_MS = 10000;
         static constexpr uint8_t MAX_REPAIR_ATTEMPTS = 3; // per restored bulb, per boot
 
+
+        void FastconController::reset_owner_io_()
+        {
+            if (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING)
+                this->restart_discovery_ = true;
+            else
+            {
+                this->restart_discovery_ = false;
+                this->discovery_io_ = DiscoveryIO::REST;
+                this->discovery_io_started_ = millis();
+            }
+        }
+
+        bool FastconController::import_mesh(const std::string &text, const std::vector<uint8_t> &light_ids,
+                                             bool replace_existing)
+        {
+            std::array<uint8_t, 4> key{};
+            if (!parse_mesh_key(text, key))
+                return false;
+            if (!replace_existing)
+            {
+                this->report_pairing_("import_requires_deliberate_replacement", true);
+                return false;
+            }
+            if (this->tracker_ == nullptr || this->pairing_active_ || this->identify_active_ || this->import_listening_ ||
+                this->adv_state_ != AdvertiseState::IDLE || this->active_command_pending_ ||
+                (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
+                this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+            {
+                this->report_pairing_("import_busy", true);
+                return false;
+            }
+            if (light_ids.size() > this->max_lights_)
+                return false;
+            std::array<bool, 256> seen{};
+            DiscoveryRecord candidate{};
+            candidate.key = key;
+            candidate.configured_key = this->configured_key_;
+            candidate.runtime_override = 1;
+            candidate.key_known = 1; // owner-supplied, NOT independently confirmed
+            candidate.phase = DiscoveryPhase::RETAINED;
+            candidate.count = light_ids.size();
+            bool unknown = light_ids.empty();
+            for (size_t i = 0; i < light_ids.size(); i++)
+            {
+                const auto id = light_ids[i];
+                if (id == 0)
+                {
+                    unknown = true; // zero is an unknown slot, never a group-0 command
+                    continue;
+                }
+                if (seen[id])
+                    return false;
+                seen[id] = true;
+                for (auto *light : this->lights_)
+                    if (light->get_slot() == 0 && light->get_light_id() == id)
+                        return false; // do not silently steal an explicit address
+                auto &bulb = candidate.bulbs[i];
+                // Same owner-supplied slot/number preserves DID, MAC and provenance byte-for-byte.
+                if (i < this->discovery_.count && this->discovery_.bulbs[i].light_id == id &&
+                    this->discovery_.bulbs[i].claimed)
+                    bulb = this->discovery_.bulbs[i];
+                else
+                {
+                    bulb.light_id = id;
+                    bulb.claimed = 3; // OWNER_IMPORT, not MANUAL visible confirmation
+                }
+            }
+            // Do NOT use apply_mesh_key: that path intentionally schedules ON enumeration.
+            // Stage+sync before touching live key, mappings, queue or sensors. Restore the
+            // old queued preference too if sync fails, so a later sync cannot commit it.
+            if (!global_preferences->sync())
+            {
+                this->report_pairing_("storage_error", true);
+                return false;
+            }
+            if (!this->preference_.save(&candidate) || !global_preferences->sync())
+            {
+                this->preference_.save(&this->discovery_);
+                global_preferences->sync();
+                this->report_pairing_("storage_error", true);
+                return false;
+            }
+            this->clear_queue_for_key_change_();
+            this->discovery_ = candidate;
+            this->mesh_key_ = key;
+            this->mesh_key_confirmed_ = false;
+            this->enumeration_seen_ = {};
+            this->enumeration_macs_ = {};
+            this->factory_seen_ = {};
+            this->probe_next_ = {};
+            this->restored_pending_ = {};
+            this->repair_seen_ = {};
+            this->repair_attempts_ = {};
+            this->slot_conflict_warned_ = {};
+            this->pairing_candidates_.clear();
+            this->discovery_stopped_ = false;
+            this->discovery_failed_ = false;
+            this->failure_reported_ = false;
+            this->import_listening_ = unknown;
+            this->import_status_seen_ = false;
+            this->owner_session_started_ = millis();
+            this->reset_owner_io_();
+            this->bind_slots_();
+            if (this->mac_sensor_ != nullptr) this->mac_sensor_->refresh();
+            if (this->key_sensor_ != nullptr) this->key_sensor_->refresh();
+            this->report_pairing_(unknown ? "import_listening" : "import_saved", false);
+            return true;
+        }
+
+        bool FastconController::identify_light(uint8_t light_id, bool confirm_visible)
+        {
+            this->expire_owner_session_();
+            if (this->tracker_ == nullptr || light_id == 0 || this->pairing_active_ || this->import_listening_ ||
+                this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->discovery_failed_ ||
+                (this->discovery_.phase != DiscoveryPhase::DONE && this->discovery_.phase != DiscoveryPhase::RETAINED))
+                return false;
+            if (confirm_visible)
+            {
+                if (!this->identify_active_ || this->identify_id_ != light_id)
+                    return false;
+                // Explicit owner attestation, never a send callback or a control echo.
+                for (uint8_t i = 0; i < this->discovery_.count; i++)
+                    if (this->discovery_.bulbs[i].light_id == light_id)
+                    {
+                        const auto previous = this->discovery_;
+                        this->discovery_.bulbs[i].claimed = 2;
+                        this->discovery_.key_known = 1;
+                        if (!this->save_discovery_())
+                        {
+                            this->discovery_ = previous;
+                            this->preference_.save(&previous);
+                            global_preferences->sync();
+                            this->report_pairing_("storage_error", true);
+                            return false;
+                        }
+                        this->bind_slots_();
+                        this->identify_active_ = false;
+                        this->reset_owner_io_();
+                        this->report_pairing_("identify_manual", false);
+                        return true;
+                    }
+                return false;
+            }
+            if (this->identify_active_ || this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                return false;
+            // The selected address is never inferred or swept. Reserve unknown numbers
+            // durably before lighting them, but do not mark them as confirmed.
+            uint8_t index = 0;
+            for (; index < this->discovery_.count; index++)
+                if (this->discovery_.bulbs[index].light_id == light_id) break;
+            if (index == this->discovery_.count)
+            {
+                for (auto *light : this->lights_)
+                    if (light->get_slot() == 0 && light->get_light_id() == light_id)
+                        return false;
+                for (index = 0; index < this->discovery_.count; index++)
+                    if (this->discovery_.bulbs[index].light_id == 0) break;
+                if (index >= this->max_lights_) return false;
+                const auto previous = this->discovery_;
+                if (index == this->discovery_.count) this->discovery_.count++;
+                this->discovery_.bulbs[index] = {};
+                this->discovery_.bulbs[index].light_id = light_id;
+                if (!this->save_discovery_())
+                {
+                    this->discovery_ = previous;
+                    this->report_pairing_("storage_error", true);
+                    return false;
+                }
+            }
+            ESP_LOGW(TAG, "Identify WILL TURN ON selected light_id=%u only; confirm its visible result explicitly", light_id);
+            this->report_pairing_("identify_will_light_selected_address", true);
+            this->identify_active_ = true;
+            this->identify_id_ = light_id;
+            this->owner_session_started_ = millis();
+            this->reset_owner_io_();
+            this->queue_discovery_(DISCOVERY_QUEUE_KEY, this->single_control(light_id, {0xff}));
+            return true;
+        }
+
+        void FastconController::expire_owner_session_()
+        {
+            if (!this->import_listening_ && !this->identify_active_)
+                return;
+            const bool radio_unknown = this->adv_state_ == AdvertiseState::RADIO_UNKNOWN;
+            if (!radio_unknown && millis() - this->owner_session_started_ < PAIRING_DEADLINE_MS)
+                return;
+            const char *outcome = this->import_listening_ ?
+                (this->import_status_seen_ ? "import_listen_verified" : "import_listen_inconclusive") : "identify_inconclusive";
+            this->import_listening_ = false;
+            this->identify_active_ = false;
+            this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
+            this->reset_owner_io_();
+            this->report_pairing_(radio_unknown ? "radio_unknown" : outcome, true);
+        }
+
         // Pair-next sessions deliberately reuse the factory codec and radio rounds,
         // never the legacy MAC-based repair heuristic. Only an owner-confirmed DID
         // and its reserved number can authorize SET_KEY.
@@ -140,12 +343,12 @@ namespace esphome
             this->pairing_state_ = state;
             if (warning)
             {
-                ESP_LOGW(TAG, "Pair next bulb: %s", state);
+                ESP_LOGW(TAG, "Owner session: %s", state);
                 this->status_set_warning(state);
             }
             else
             {
-                ESP_LOGI(TAG, "Pair next bulb: %s", state);
+                ESP_LOGI(TAG, "Owner session: %s", state);
                 if (this->adv_state_ != AdvertiseState::RADIO_UNKNOWN)
                     this->status_clear_warning();
             }
@@ -206,6 +409,11 @@ namespace esphome
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
             {
                 this->report_pairing_("radio_unknown", true);
+                return false;
+            }
+            if (this->import_listening_ || this->identify_active_)
+            {
+                this->report_pairing_("busy", true);
                 return false;
             }
             // Clear Pairing and known-key enumeration are separate owner operations.
@@ -300,7 +508,7 @@ namespace esphome
             }
             uint8_t index = 255;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (!this->discovery_.bulbs[i].claimed)
+                if (!this->discovery_.bulbs[i].claimed && this->discovery_.bulbs[i].light_id != 0)
                 {
                     index = i; // stable slot order; one pending target per explicit retry
                     break;
@@ -466,6 +674,8 @@ namespace esphome
         // key re-pairs only via a power-cycle in the factory window or a known-key import.
         void FastconController::clear_pairing()
         {
+            this->import_listening_ = false;
+            this->identify_active_ = false;
             // The deliberate destructive reset is NOT a pair-next session.
             if (this->pairing_active_)
                 this->end_pairing_("cancelled_pending", true);
@@ -586,18 +796,23 @@ namespace esphome
         void FastconController::confirm_bulb_(uint8_t index, uint8_t confirmation)
         {
             auto &bulb = this->discovery_.bulbs[index];
-            if (bulb.claimed)
+            if (bulb.claimed == confirmation)
+            {
+                if (confirmation == 1) this->mesh_key_confirmed_ = true;
                 return;
+            }
             const auto previous = this->discovery_;
             bulb.claimed = confirmation;
             this->discovery_.key_known = 1;
             if (!this->save_discovery_())
             {
                 this->discovery_ = previous;
+                this->preference_.save(&previous);
+                global_preferences->sync();
                 this->discovery_failed_ = true;
                 return;
             }
-            this->mesh_key_confirmed_ = confirmation == 1;
+            if (confirmation == 1) this->mesh_key_confirmed_ = true;
             ESP_LOGI(TAG, "Discovered light_id=%u mesh_key=%02X%02X%02X%02X", bulb.light_id,
                      this->mesh_key_[0], this->mesh_key_[1], this->mesh_key_[2], this->mesh_key_[3]);
             this->bind_slots_();
@@ -607,6 +822,7 @@ namespace esphome
         {
             if (this->tracker_ == nullptr)
                 return this->parse_state_device_(device);
+            this->expire_owner_session_();
             if (this->pairing_active_ && millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
                 this->expire_pairing_();
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->is_self_device_(device))
@@ -662,6 +878,47 @@ namespace esphome
                 if (!decode_heartbeat(frame, key, id))
                     continue;
                 handled = true;
+                if (this->import_listening_)
+                {
+                    bool recorded = false;
+                    for (uint8_t i = 0; i < this->discovery_.count; i++)
+                        recorded |= this->discovery_.bulbs[i].light_id == id;
+                    for (auto *light : this->lights_)
+                        recorded |= light->get_slot() == 0 && light->get_light_id() == id;
+                    if (!recorded)
+                    {
+                        uint8_t index = 0;
+                        for (; index < this->discovery_.count; index++)
+                            if (this->discovery_.bulbs[index].light_id == 0) break;
+                        if (index < this->max_lights_)
+                        {
+                            const auto previous = this->discovery_;
+                            if (index == this->discovery_.count) this->discovery_.count++;
+                            this->discovery_.bulbs[index] = {};
+                            this->discovery_.bulbs[index].light_id = id;
+                            this->discovery_.bulbs[index].claimed = 1;
+                            if (!this->save_discovery_())
+                            {
+                                this->discovery_ = previous;
+                                this->import_listening_ = false;
+                                this->report_pairing_("storage_error", true);
+                                continue;
+                            }
+                            this->bind_slots_();
+                        }
+                    }
+                    this->import_status_seen_ = true;
+                    this->mesh_key_confirmed_ = true;
+                }
+                if (this->identify_active_ && id == this->identify_id_)
+                {
+                    for (uint8_t i = 0; i < this->discovery_.count; i++)
+                        if (this->discovery_.bulbs[i].light_id == id)
+                            this->confirm_bulb_(i);
+                    this->identify_active_ = false;
+                    this->reset_owner_io_();
+                    this->report_pairing_(this->discovery_failed_ ? "storage_error" : "identify_verified", this->discovery_failed_);
+                }
                 if (this->pairing_active_)
                 {
                     // Number + saved key identify the reserved target. A shared MAC
@@ -964,7 +1221,7 @@ namespace esphome
                 }
             }
             if (!this->pairing_active_ && (this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED) &&
-                !this->discovery_stopped_ && this->claimed_count_() > 0)
+                !this->discovery_stopped_ && (this->claimed_count_() > 0 || this->import_listening_ || this->identify_active_))
             {
                 // Inactive provisioning: briefly listen for saved bulb telemetry, then rest.
                 switch (this->discovery_io_)
@@ -976,7 +1233,8 @@ namespace esphome
                     this->discovery_io_started_ = now;
                     break;
                 case DiscoveryIO::REST:
-                    if (now - this->discovery_io_started_ >= STEADY_LISTEN_REST_MS &&
+                    if (now - this->discovery_io_started_ >=
+                        (this->import_listening_ || this->identify_active_ ? SCAN_REST_MS : STEADY_LISTEN_REST_MS) &&
                         this->adv_state_ == AdvertiseState::IDLE && this->is_queue_empty())
                     {
                         this->scan_finished_ = false;

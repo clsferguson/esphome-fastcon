@@ -1783,38 +1783,6 @@ static void test_multiple_ids_in_one_scan()
     assert(saved.bulbs[1].claimed && saved.bulbs[1].light_id == 2 && saved.bulbs[1].mac == mac2);
 }
 
-static void test_recovery_wake_heartbeat_enumerates()
-{
-    test_preferences.clear();
-    TestController c;
-    esp32_ble_tracker::ESP32BLETracker tracker;
-    prepare(c, tracker);
-    c.discovery_.phase = DiscoveryPhase::RECOVERY;
-    c.discovery_.candidate = 4;
-
-    bool scanning = false;
-    for (int step = 0; step < 400 && !scanning; step++) {
-        test_now += 10;
-        c.loop();
-        tracker.tick(c);
-        scanning = tracker.scanning;
-    }
-    assert(scanning && "WAKE scan did not start");
-    receive(c, heartbeat(app_mesh_key(4), 2));
-
-    bool completed = false;
-    for (int step = 0; step < 400 && !completed; step++) {
-        test_now += 10;
-        c.loop();
-        tracker.tick(c);
-        completed = !tracker.scanning && c.discovery_io_ == TestController::DiscoveryIO::REST;
-    }
-    assert(completed && "WAKE scan did not complete");
-    assert(c.discovery_.phase == DiscoveryPhase::ENUMERATE);
-    assert(c.discovery_.key == app_mesh_key(4));
-    assert(c.discovery_.candidate == 4);
-}
-
 static void test_discovery_exit_no_control_frames()
 {
     test_preferences.clear();
@@ -2215,8 +2183,297 @@ static void test_slot_linked_transitions()
     assert(linked.published.size() >= 5);
 }
 
+// Run the real timed radio/scan loop, without injecting any bulb responses.
+static void run_quietly(TestController &controller, esp32_ble_tracker::ESP32BLETracker &tracker,
+                        uint32_t duration)
+{
+    const auto start = test_now;
+    while (test_now - start < duration) {
+        test_now += 10;
+        controller.loop();
+        tracker.tick(controller);
+    }
+}
+
+static void test_timeout_without_recovery()
+{
+    for (bool fail_scan : {false, true}) {
+        test_preferences.clear();
+        test_advertisements.clear();
+        TestController controller;
+        esp32_ble_tracker::ESP32BLETracker tracker;
+        prepare(controller, tracker, 4, 1);
+        tracker.fail_start = fail_scan;
+        run_quietly(controller, tracker, 1500);
+        assert(controller.discovery_.phase == DiscoveryPhase::FAILED && controller.discovery_stopped_);
+        assert(controller.discovery_.candidate == 0 && !controller.ready());
+        const auto ads = test_advertisements.size();
+        const auto scans = tracker.starts;
+        run_quietly(controller, tracker, 120000);
+        assert(test_advertisements.size() == ads && tracker.starts == scans);
+        assert(controller.is_queue_empty());
+        DiscoveryRecord saved{};
+        assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&saved));
+        assert(saved.phase == DiscoveryPhase::FAILED);
+        TestController reboot;
+        esp32_ble_tracker::ESP32BLETracker reboot_tracker;
+        prepare(reboot, reboot_tracker);
+        run_quietly(reboot, reboot_tracker, 20000);
+        assert(test_advertisements.size() == ads && reboot_tracker.starts == 0);
+        // With no saved bulbs, the existing owner reset safely opens a fresh window.
+        reboot.clear_pairing();
+        run_quietly(reboot, reboot_tracker, 500);
+        assert(reboot.discovery_.phase == DiscoveryPhase::FACTORY && test_advertisements.size() > ads);
+        // A retry must accept identities, not merely advertise a new WAKE.
+        const std::vector<uint8_t> factory{0x4e, 1, 2, 3, 1, 2, 3, 4, 5, 6,
+                                         0x2a, 0xa8, 0x5e, 0x36, 0x7b, 0xc4};
+        round(reboot, reboot_tracker, factory);
+        assert(reboot.discovery_.count == 1);
+        // Also retry the original, non-rebooted controller after timeout scan cleanup.
+        tracker.fail_start = false;
+        controller.clear_pairing();
+        round(controller, tracker, factory);
+        assert(controller.discovery_.count == 1);
+    }
+}
+
+static void test_legacy_recovery_inactive(unsigned claimed, bool pending)
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    DiscoveryRecord legacy{};
+    legacy.key = app_mesh_key(1234);
+    legacy.configured_key = app_mesh_key(5678);
+    legacy.phase = DiscoveryPhase::RECOVERY;
+    legacy.candidate = 7350;
+    legacy.count = claimed + (pending ? 1 : 0);
+    legacy.key_known = claimed != 0;
+    for (unsigned i = 0; i < legacy.count; i++) {
+        legacy.bulbs[i].light_id = i + 2;
+        legacy.bulbs[i].claimed = i < claimed;
+        legacy.bulbs[i].did = {1, 2, 3, 4, 5, static_cast<uint8_t>(i + 6)};
+        legacy.bulbs[i].mac = 100 + i;
+    }
+    auto pref = global_preferences->make_preference<DiscoveryRecord>(1, true);
+    assert(pref.save(&legacy));
+    for (unsigned boot = 0; boot < 2; boot++) {
+        TestController controller;
+        esp32_ble_tracker::ESP32BLETracker tracker;
+        std::array<FastconLight, 4> slots{FastconLight(0), FastconLight(0), FastconLight(0), FastconLight(0)};
+        std::array<light::LightState, 4> states;
+        for (unsigned i = 0; i < 4; i++) {
+            slots[i].set_slot(i + 1);
+            slots[i].set_controller(&controller);
+            slots[i].setup_state(&states[i]);
+            states[i].output = &slots[i];
+            controller.register_light(&slots[i]);
+        }
+        controller.set_preference_key(1);
+        // Even opt-in exit-state must not emit a group ON during migration.
+        controller.set_discovery(&tracker, 4, 30, true);
+        controller.setup();
+        assert(controller.discovery_.phase != DiscoveryPhase::RECOVERY);
+        assert(controller.ready() == (claimed != 0));
+        run_quietly(controller, tracker, 35000);
+        assert(test_advertisements.empty() && controller.is_queue_empty());
+        DiscoveryRecord saved{};
+        assert(pref.load(&saved));
+        auto expected = legacy;
+        expected.phase = saved.phase;
+        assert(std::memcmp(&saved, &expected, sizeof(saved)) == 0);
+        assert(saved.phase != DiscoveryPhase::FACTORY && saved.phase != DiscoveryPhase::RECOVERY);
+        for (unsigned i = 0; i < 4; i++)
+            assert(slots[i].get_light_id() == (i < claimed ? i + 2 : 0));
+        FastconMacSensor mac;
+        FastconKeySensor key;
+        mac.set_controller(&controller);
+        key.set_controller(&controller);
+        mac.refresh(); key.refresh();
+        assert(key.state == (claimed ? "31323334" : "unknown"));
+        assert((mac.state.find("pending") != std::string::npos) == pending);
+        if (claimed) {
+            // Scanner failures must remain telemetry failures, not restart provisioning.
+            tracker.fail_start = true;
+            run_quietly(controller, tracker, 11000);
+            assert(!controller.discovery_failed_ && controller.ready());
+            tracker.fail_start = false;
+            run_quietly(controller, tracker, 11000);
+            assert(tracker.starts > 0); // retained claimed bulbs still get passive telemetry
+            receive(controller, state_heartbeat(legacy.key, 2, 0xbf));
+            slots[0].write_state(&states[0]);
+            assert(states[0].current_values.is_on() && states[0].current_values.get_brightness() < 1.0f);
+            assert(controller.is_queue_empty() && test_advertisements.empty());
+        } else {
+            assert(tracker.starts == 0);
+        }
+    }
+}
+
+static void test_empty_enumeration_stops(bool imported)
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    prepare(controller, tracker);
+    if (imported)
+        assert(controller.apply_mesh_key("31323334"));
+    else {
+        // OTA from an old tentative candidate match, before enumeration confirmed it.
+        controller.discovery_.phase = DiscoveryPhase::ENUMERATE;
+        controller.discovery_.key_known = 1;
+        controller.discovery_.candidate = 1234;
+    }
+    run_quietly(controller, tracker, 15000);
+    assert(controller.discovery_.phase == DiscoveryPhase::FAILED && controller.discovery_stopped_);
+    assert(controller.discovery_.count == 0);
+    const auto ads = test_advertisements.size();
+    const auto scans = tracker.starts;
+    assert(ads == 16 && scans == 16); // explicit enumeration only; no candidate or WAKE rounds
+    run_quietly(controller, tracker, 60000);
+    assert(test_advertisements.size() == ads && tracker.starts == scans);
+    assert(controller.is_queue_empty());
+}
+
+static void test_timeout_keeps_claimed_telemetry()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    DiscoveryRecord saved{};
+    saved.key = app_mesh_key(1234);
+    saved.key_known = 1;
+    saved.count = 1;
+    saved.bulbs[0].light_id = 2;
+    saved.bulbs[0].claimed = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&saved));
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    FastconLight slot(0);
+    light::LightState state;
+    state.output = &slot;
+    slot.set_controller(&controller);
+    slot.set_slot(1);
+    slot.setup_state(&state);
+    controller.register_light(&slot);
+    prepare(controller, tracker, 4, 1);
+    run_quietly(controller, tracker, 1500);
+    assert(controller.discovery_.phase == DiscoveryPhase::DONE && controller.ready());
+    const auto ads = test_advertisements.size();
+    run_quietly(controller, tracker, 30000);
+    receive(controller, state_heartbeat(saved.key, 2, 0xbf));
+    slot.write_state(&state);
+    assert(state.current_values.is_on() && state.current_values.get_brightness() < 1.0f);
+    assert(controller.is_queue_empty() && test_advertisements.size() == ads);
+}
+
+static void test_timeout_discards_queued_provisioning()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    prepare(controller, tracker, 4, 1);
+    controller.loop(); // starts one bounded WAKE, then simulate a delayed radio handoff
+    controller.send_discovery_round_(); // queued but not on air when the deadline expires
+    const auto ads = test_advertisements.size();
+    test_now += 1000;
+    run_quietly(controller, tracker, 2000);
+    assert(controller.discovery_stopped_ && controller.is_queue_empty());
+    assert(test_advertisements.size() == ads);
+}
+
+static void test_legacy_migration_save_failure()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    DiscoveryRecord legacy{};
+    legacy.phase = DiscoveryPhase::RECOVERY;
+    legacy.candidate = 50;
+    legacy.key = app_mesh_key(1234);
+    legacy.count = 1;
+    legacy.bulbs[0].light_id = 3;
+    legacy.bulbs[0].did = {1, 2, 3, 4, 5, 6};
+    auto pref = global_preferences->make_preference<DiscoveryRecord>(1, true);
+    assert(pref.save(&legacy));
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    test_storage_ok = false;
+    prepare(controller, tracker);
+    run_quietly(controller, tracker, 30000);
+    assert(controller.discovery_.phase == DiscoveryPhase::RETAINED && controller.discovery_failed_);
+    assert(test_advertisements.empty() && tracker.starts == 0);
+    DiscoveryRecord saved{};
+    assert(pref.load(&saved) && std::memcmp(&saved, &legacy, sizeof(saved)) == 0);
+    test_storage_ok = true;
+    run_quietly(controller, tracker, 15000);
+    assert(pref.load(&saved) && saved.phase == DiscoveryPhase::RETAINED);
+    legacy.phase = DiscoveryPhase::RETAINED;
+    assert(std::memcmp(&saved, &legacy, sizeof(saved)) == 0);
+    assert(!controller.discovery_failed_ && test_advertisements.empty() && tracker.starts == 0);
+}
+
+static void test_control_without_provisioning()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    DiscoveryRecord saved{};
+    saved.phase = DiscoveryPhase::DONE;
+    saved.key = app_mesh_key(1234);
+    saved.key_known = 1;
+    saved.count = 4;
+    for (unsigned i = 0; i < 4; i++) {
+        saved.bulbs[i].claimed = 1;
+        saved.bulbs[i].light_id = i + 1;
+    }
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&saved));
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    prepare(controller, tracker);
+    run_quietly(controller, tracker, 25000);
+    assert(test_advertisements.empty());
+    for (const auto &data : std::vector<std::vector<uint8_t>>{{0xff}, {0}, {0xff, 0, 255, 0, 0, 0}}) {
+        assert(controller.queueCommand(1, controller.single_control(1, data)));
+        run_quietly(controller, tracker, 1000);
+    }
+    assert(test_advertisements.size() == 3);
+    for (const auto &ad : test_advertisements) {
+        std::vector<uint8_t> rf(15, 0);
+        rf.insert(rf.end(), ad.begin() + 7, ad.end());
+        WhiteningContext ctx;
+        whitening_init(0x25, ctx);
+        whitening_encode(rf, ctx);
+        assert((((rf[21] ^ DEFAULT_ENCRYPT_KEY[0]) >> 4) & 7) == 5);
+        assert((rf[25] ^ saved.key[0]) % 16 == 2 && (rf[26] ^ saved.key[1]) == 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1) {
+        test_timeout_without_recovery();
+        test_timeout_discards_queued_provisioning();
+        test_timeout_keeps_claimed_telemetry();
+        test_legacy_migration_save_failure();
+        test_legacy_recovery_inactive(0, false);
+        test_legacy_recovery_inactive(1, true);
+        test_legacy_recovery_inactive(4, false);
+        test_empty_enumeration_stops(true);
+        test_empty_enumeration_stops(false);
+        test_control_without_provisioning();
+    }
+    if (argc > 1) {
+        const std::string which(argv[1]);
+        if (which == "timeout-idle") { test_timeout_without_recovery(); return 0; }
+        if (which == "timeout-queued") { test_timeout_discards_queued_provisioning(); return 0; }
+        if (which == "timeout-telemetry") { test_timeout_keeps_claimed_telemetry(); return 0; }
+        if (which == "migration-save-failure") { test_legacy_migration_save_failure(); return 0; }
+        if (which == "legacy-empty") { test_legacy_recovery_inactive(0, false); return 0; }
+        if (which == "legacy-pending") { test_legacy_recovery_inactive(1, true); return 0; }
+        if (which == "legacy-four") { test_legacy_recovery_inactive(4, false); return 0; }
+        if (which == "import-empty") { test_empty_enumeration_stops(true); return 0; }
+        if (which == "enumeration-empty") { test_empty_enumeration_stops(false); return 0; }
+        if (which == "control-no-provisioning") { test_control_without_provisioning(); return 0; }
+    }
     if (argc == 1) {
         test_slot_linked_transitions();
         test_sequence_reboot(argv[0]);
@@ -2269,7 +2526,6 @@ int main(int argc, char **argv)
         else if (which == "missing") test_stop_missing_completion();
         else if (which == "immediate") test_stop_immediate_failure();
         else if (which == "cap") test_stop_attempt_cap();
-        else if (which == "wake-heartbeat") test_recovery_wake_heartbeat_enumerates();
         else if (which == "rejected-key-retry") test_rejected_key_preserves_factory_retry();
         else if (which == "exit-state-off") test_discovery_exit_no_control_frames();
         else if (which == "exit-state-on") test_discovery_exit_optin();
@@ -2303,7 +2559,6 @@ int main(int argc, char **argv)
     test_stop_missing_completion();
     test_stop_immediate_failure();
     test_stop_attempt_cap();
-    test_recovery_wake_heartbeat_enumerates();
     test_rejected_key_preserves_factory_retry();
     test_discovery_exit_no_control_frames();
     test_discovery_exit_optin();
@@ -2469,31 +2724,15 @@ int main(int argc, char **argv)
     receive(pending, heartbeat(key, 1));
     assert(pending.discovery_.count == 1);
 
-    // Only one queued command per recovery candidate, even with repeat_count: 5.
+    // Even an exhausted legacy checkpoint becomes retained and never starts over.
     pending.clear_queue();
-    pending.set_repeat_count(5);
-    pending.discovery_.count = 0;
-    pending.discovery_.phase = DiscoveryPhase::RECOVERY;
-    pending.discovery_.candidate = 1;
-    pending.send_discovery_round_();
-    assert(pending.queue_.size() == 1 && pending.queue_[0].sends_left == 1);
-    pending.clear_queue();
-    for (int i = 0; i < 49; i++) pending.finish_discovery_round_();
-    assert(pending.discovery_.candidate == 50);
-    assert(pref.load(&saved) && saved.candidate == 50);
-    pending.discovery_.candidate = 9999;
-    pending.finish_discovery_round_();
-    assert(pending.discovery_.phase == DiscoveryPhase::FAILED);
-    assert(!pending.ready());
-
-    // An exhausted checkpoint must never wrap around to key 0000 on reboot.
     pending.discovery_.phase = DiscoveryPhase::RECOVERY;
     pending.discovery_.candidate = 10000;
     assert(pending.save_discovery_());
     TestController exhausted;
     esp32_ble_tracker::ESP32BLETracker exhausted_tracker;
     prepare(exhausted, exhausted_tracker);
-    assert(exhausted.discovery_.phase == DiscoveryPhase::FAILED);
+    assert(exhausted.discovery_.phase == DiscoveryPhase::RETAINED);
 
     assert(!exhausted.apply_mesh_key("invalid!"));
     assert(exhausted.apply_mesh_key("31323334"));
@@ -2521,101 +2760,36 @@ int main(int argc, char **argv)
     reflashed.setup();
     assert(reflashed.mesh_key_ == app_mesh_key(5678));
 
-    // A radio API failure is not a tested key: do not skip it silently.
+    // A radio API failure must not discard a pending identity or its key.
+    test_preferences.clear();
     TestController radio_failure;
     esp32_ble_tracker::ESP32BLETracker failure_tracker;
     prepare(radio_failure, failure_tracker);
-    radio_failure.discovery_.phase = DiscoveryPhase::RECOVERY;
-    radio_failure.discovery_.candidate = 100;
+    const auto radio_key = radio_failure.mesh_key_;
+    radio_failure.discovery_io_ = TestController::DiscoveryIO::SCAN;
+    receive(radio_failure, factory);
     radio_failure.discovery_io_ = TestController::DiscoveryIO::SEND;
     test_advertise_result = 1;
-    for (int i = 0; i < 100; i++) {
-        test_now += 10;
-        radio_failure.loop();
-        if (radio_failure.discovery_io_ == TestController::DiscoveryIO::STOPPING) radio_failure.on_scan_end();
-    }
+    run_quietly(radio_failure, failure_tracker, 1000);
     test_advertise_result = ESP_OK;
-    assert(radio_failure.discovery_.candidate == 100 && radio_failure.discovery_failed_);
+    assert(radio_failure.discovery_failed_ && radio_failure.discovery_.count == 1);
+    assert(radio_failure.mesh_key_ == radio_key);
+    assert(pref.load(&saved) && saved.count == 1 && saved.key == radio_key && !saved.bulbs[0].claimed);
 
-    // A rejected advertising stop has no completion callback: retain the candidate,
-    // retry radio handoff after the normal FAILED backoff, then complete that round.
-    test_preferences.clear();
-    TestController advertising_stop_failure;
-    esp32_ble_tracker::ESP32BLETracker advertising_stop_tracker;
-    prepare(advertising_stop_failure, advertising_stop_tracker);
-    advertising_stop_failure.discovery_.phase = DiscoveryPhase::RECOVERY;
-    advertising_stop_failure.discovery_.candidate = 149;
-    assert(advertising_stop_failure.save_discovery_());
-    test_stop_advertising_result = 1;
-    for (int step = 0; step < 1000 && !advertising_stop_failure.discovery_failed_; step++) {
-        test_now += 10;
-        advertising_stop_failure.loop();
-        advertising_stop_tracker.tick(advertising_stop_failure);
-    }
-    assert(advertising_stop_failure.discovery_failed_);
-    assert(advertising_stop_failure.discovery_.candidate == 149);
-    test_stop_advertising_result = ESP_OK;
-    for (int step = 0; step < 15000 && advertising_stop_failure.discovery_.candidate == 149; step++) {
-        test_now += 10;
-        advertising_stop_failure.loop();
-        advertising_stop_tracker.tick(advertising_stop_failure);
-    }
-    assert(advertising_stop_failure.discovery_.candidate == 150);
-
-    // Async scan failures are cleanup callbacks, not completed listen windows.
+    // Async scan cleanup is not a full enumeration listen window; retry the ID.
     for (bool fail_start : {true, false}) {
         test_preferences.clear();
         TestController scanner_failure;
         esp32_ble_tracker::ESP32BLETracker scanner_failure_tracker;
         prepare(scanner_failure, scanner_failure_tracker);
-        scanner_failure.discovery_.phase = DiscoveryPhase::RECOVERY;
-        scanner_failure.discovery_.candidate = 149; // next value would checkpoint
-        assert(scanner_failure.save_discovery_());
+        assert(scanner_failure.apply_mesh_key("31323334"));
         scanner_failure_tracker.fail_start = fail_start;
         scanner_failure_tracker.fail_stop = !fail_start;
-        for (int step = 0; step < 500; step++) {
-            test_now += 10;
-            scanner_failure.loop();
-            scanner_failure_tracker.tick(scanner_failure);
-        }
+        run_quietly(scanner_failure, scanner_failure_tracker, 5000);
         assert(scanner_failure_tracker.starts == 1);
-        assert(scanner_failure.discovery_.candidate == 149 && scanner_failure.discovery_failed_);
-        assert(pref.load(&saved) && saved.candidate == 149);
-        TestController scanner_reboot;
-        esp32_ble_tracker::ESP32BLETracker scanner_reboot_tracker;
-        prepare(scanner_reboot, scanner_reboot_tracker);
-        assert(scanner_reboot.discovery_.candidate == 149);
-        round(scanner_reboot, scanner_reboot_tracker);
-        assert(scanner_reboot.discovery_.candidate == 150);
+        assert(scanner_failure.probe_id_ == 1 && scanner_failure.discovery_failed_);
+        assert(pref.load(&saved) && saved.phase == DiscoveryPhase::ENUMERATE);
     }
-
-    // Repeated failures retain both in-memory and persisted identities and candidate.
-    test_preferences.clear();
-    TestController retrying;
-    esp32_ble_tracker::ESP32BLETracker retry_tracker;
-    prepare(retrying, retry_tracker);
-    retrying.discovery_.phase = DiscoveryPhase::RECOVERY;
-    retrying.discovery_.candidate = 149;
-    retrying.discovery_.count = 2;
-    retrying.discovery_.bulbs[0].did = {1, 2, 3, 4, 5, 6};
-    retrying.discovery_.bulbs[0].light_id = 1;
-    retrying.discovery_.bulbs[0].claimed = 1;
-    retrying.discovery_.bulbs[1].did = {6, 5, 4, 3, 2, 1};
-    retrying.discovery_.bulbs[1].light_id = 2;
-    const auto retry_key = retrying.mesh_key_;
-    assert(retrying.save_discovery_());
-    retry_tracker.fail_start = true;
-    for (int step = 0; step < 12000; step++) {
-        test_now += 10;
-        retrying.loop();
-        retry_tracker.tick(retrying);
-        assert(retrying.discovery_.candidate == 149);
-    }
-    assert(retry_tracker.starts >= 10);
-    assert(retrying.mesh_key_ == retry_key && retrying.discovery_.count == 2);
-    assert(pref.load(&saved) && saved.candidate == 149 && saved.count == 2);
-    assert(saved.bulbs[0].did == retrying.discovery_.bulbs[0].did && saved.bulbs[0].claimed);
-    assert(saved.bulbs[1].did == retrying.discovery_.bulbs[1].did && !saved.bulbs[1].claimed);
 
     // The factory deadline is wall-clock time even when all scan starts fail.
     test_preferences.clear();
@@ -2634,14 +2808,11 @@ int main(int argc, char **argv)
     test_now += 10;
     timeout_failure.loop();
     timeout_tracker.tick(timeout_failure);
-    assert(timeout_failure.discovery_.phase == DiscoveryPhase::RECOVERY);
+    assert(timeout_failure.discovery_.phase == DiscoveryPhase::FAILED);
     timeout_tracker.fail_start = false;
-    for (int step = 0; step < 2000 && timeout_failure.discovery_.candidate == 0; step++) {
-        test_now += 10;
-        timeout_failure.loop();
-        timeout_tracker.tick(timeout_failure);
-    }
-    assert(timeout_failure.discovery_.candidate > 0);
+    const auto timeout_ads = test_advertisements.size();
+    run_quietly(timeout_failure, timeout_tracker, 20000);
+    assert(timeout_failure.discovery_.candidate == 0 && test_advertisements.size() == timeout_ads);
 
     // Expiring in the middle of a valid factory scan must not consume key 0.
     test_preferences.clear();
@@ -2657,7 +2828,7 @@ int main(int argc, char **argv)
     test_now += 1000;
     crossing.loop();
     crossing_tracker.tick(crossing);
-    assert(crossing.discovery_.phase == DiscoveryPhase::RECOVERY);
+    assert(crossing.discovery_.phase == DiscoveryPhase::FAILED);
     for (int step = 0; step < 50; step++) {
         test_now += 10;
         crossing.loop();
@@ -2714,11 +2885,10 @@ int main(int argc, char **argv)
     TestController delayed_scan;
     esp32_ble_tracker::ESP32BLETracker delayed_tracker;
     prepare(delayed_scan, delayed_tracker);
-    delayed_scan.discovery_.phase = DiscoveryPhase::RECOVERY;
-    delayed_scan.discovery_.candidate = 101;
+    assert(delayed_scan.apply_mesh_key("31323334"));
     delayed_tracker.start_delay_ms = 300;
     round(delayed_scan, delayed_tracker);
-    assert(delayed_scan.discovery_.candidate == 102 && !delayed_scan.discovery_failed_);
+    assert(delayed_scan.probe_id_ == 2 && !delayed_scan.discovery_failed_);
     assert(test_now - delayed_tracker.requested_at >= 500);
 
     // An early scan-end cannot become a full listen window during later cleanup.
@@ -2726,8 +2896,7 @@ int main(int argc, char **argv)
     TestController short_scan;
     esp32_ble_tracker::ESP32BLETracker short_tracker;
     prepare(short_scan, short_tracker);
-    short_scan.discovery_.phase = DiscoveryPhase::RECOVERY;
-    short_scan.discovery_.candidate = 101;
+    assert(short_scan.apply_mesh_key("31323334"));
     while (!short_tracker.scanning) {
         test_now += 10;
         short_scan.loop();
@@ -2742,7 +2911,7 @@ int main(int argc, char **argv)
         short_tracker.tick(short_scan);
         test_now += 10;
     }
-    assert(short_scan.discovery_failed_ && short_scan.discovery_.candidate == 101);
+    assert(short_scan.discovery_failed_ && short_scan.probe_id_ == 1);
 
     // Boot restoration bookkeeping is independent of transport readiness.
     test_preferences.clear();
@@ -2802,10 +2971,9 @@ int main(int argc, char **argv)
         if (runtime_override)
             assert(reserved.apply_mesh_key("31323334"));
         else {
-            reserved.discovery_.phase = DiscoveryPhase::RECOVERY;
-            reserved.discovery_.candidate = 1234;
-            round(reserved, reserved_tracker, heartbeat(recovered_key, 1));
-            assert(reserved.discovery_.phase == DiscoveryPhase::ENUMERATE);
+            reserved.discovery_.phase = DiscoveryPhase::ENUMERATE;
+            reserved.discovery_.key = recovered_key;
+            reserved.mesh_key_ = recovered_key;
         }
         for (int step = 0; step < 16; step++)
             round(reserved, reserved_tracker, heartbeat(recovered_key, 1));
@@ -3153,8 +3321,6 @@ int main(int argc, char **argv)
     }
     prepare(four, four_tracker);
     const auto shared_key = four.mesh_key_;
-    four.discovery_.phase = DiscoveryPhase::RECOVERY;
-    four.discovery_.candidate = 6000;
     four.discovery_io_ = TestController::DiscoveryIO::SCAN;
     for (uint8_t i = 0; i < 4; i++) {
         auto identity = factory;
@@ -3163,8 +3329,8 @@ int main(int argc, char **argv)
         receive(four, identity);
         receive(four, identity); // repeated identity never consumes another slot
     }
-    assert(four.discovery_.phase == DiscoveryPhase::FACTORY); // boot window preempts brute force
-    assert(four.discovery_.candidate == 6000 && four.mesh_key_ == shared_key);
+    assert(four.discovery_.phase == DiscoveryPhase::FACTORY);
+    assert(four.mesh_key_ == shared_key);
     assert(four.discovery_.count == 4);
     unsigned keyed_ids = 0;
     for (int step = 0; step < 8; step++) {
@@ -3289,39 +3455,6 @@ int main(int argc, char **argv)
     std::cout << "Simulated timed four-bulb onboarding: " << test_now - onboarding_started
               << " ms; four SET_KEY installs and four confirmed slots\n";
 
-    // Exhaust the entire keyspace through the real loop and scan state machine.
-    test_preferences.clear();
-    TestController sweep;
-    esp32_ble_tracker::ESP32BLETracker sweep_tracker;
-    prepare(sweep, sweep_tracker);
-    sweep.discovery_.phase = DiscoveryPhase::RECOVERY;
-    sweep.set_repeat_count(5);
-    test_advertisements.clear();
-    const auto started = test_now;
-    for (int step = 0; step < 1000000 && sweep.discovery_.phase != DiscoveryPhase::FAILED; step++) {
-        test_now += 10;
-        sweep.loop();
-        sweep_tracker.tick(sweep);
-        if (sweep.discovery_io_ == TestController::DiscoveryIO::STOPPING && !sweep_tracker.scanning)
-            sweep.on_scan_end();
-    }
-    assert(sweep.discovery_.phase == DiscoveryPhase::FAILED && sweep.discovery_.candidate == 10000);
-    assert(sweep_tracker.starts == 12500 && test_advertisements.size() == 12500);
-    const auto sweep_finished = test_now;
-    assert(sweep_finished - started == 4374950);
-    unsigned probes = 0, wakes = 0;
-    for (const auto &advertisement : test_advertisements) {
-        std::vector<uint8_t> rf(15, 0);
-        rf.insert(rf.end(), advertisement.begin() + 7, advertisement.end());
-        WhiteningContext ctx;
-        whitening_init(0x25, ctx);
-        whitening_encode(rf, ctx);
-        const auto type = ((rf[21] ^ DEFAULT_ENCRYPT_KEY[0]) >> 4) & 7;
-        probes += type == 5;
-        wakes += type == 0;
-    }
-    assert(probes == 10000 && wakes == 2500);
-
     // State-bearing heartbeats adopt the bound slot's state without transmitting.
     TestController telemetry;
     esp32_ble_tracker::ESP32BLETracker telemetry_tracker;
@@ -3419,6 +3552,7 @@ int main(int argc, char **argv)
     steady.loop();
     assert(steady_tracker.starts == 2 && steady.discovery_io_ == TestController::DiscoveryIO::SCAN);
 
+    test_preferences.clear();
     TestController no_claims;
     esp32_ble_tracker::ESP32BLETracker no_claims_tracker;
     prepare(no_claims, no_claims_tracker, 4);
@@ -3430,6 +3564,5 @@ int main(int argc, char **argv)
     no_claims.loop();
     assert(no_claims_tracker.starts == 0);
 
-    std::cout << "Simulated 10000-key sweep: " << sweep_finished - started << " ms; 10000 group probes plus 2500 reclaim WAKE rounds\n";
     std::cout << "Discovery runtime tests passed\n";
 }

@@ -177,6 +177,8 @@ namespace esphome
             void setup_preferences_();
             bool save_discovery_();
 #ifdef USE_FASTCON_DISCOVERY
+            bool save_owner_discovery_(const DiscoveryRecord &candidate);
+            uint8_t free_bulb_index_() const;
             // Deadline is independent of BLE availability; attempts never renew it.
             static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
             static constexpr uint8_t PAIRING_MAX_WAKES = 12;

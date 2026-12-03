@@ -3350,8 +3350,93 @@ static void test_independent_status_shape()
     assert(!c.discovery_.bulbs[0].claimed && !c.mesh_key_confirmed_);
 }
 
+// Reviewer reproductions: holes are capacity, and rejected owner records must
+// never survive a later global sync/reboot. Keep these separate from old bodies.
+static void test_import_sparse_pair(bool full_span)
+{
+    pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    FastconLight first(0), known(0); first.set_slot(1); known.set_slot(2);
+    for (auto *slot : {&first, &known}) { slot->set_controller(&c); c.register_light(slot); }
+    pair_boot(c,t);
+    assert(quiet_import(c,"31323334",full_span ? std::vector<uint8_t>{0,8,9,10} : std::vector<uint8_t>{0,8}));
+    const auto imported = c.discovery_;
+    assert(imported.bulbs[0].light_id == 0 && imported.bulbs[0].claimed == 0);
+    pair_tick(c,t,31000);
+    assert(pair_state(c) == "import_listen_inconclusive" && test_advertisements.empty());
+    // Reboot must not advertise a retry for a slot with neither DID nor number.
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    retry_pair(c); assert(pair_state(c) == "no_pending");
+    pair_next(c); assert(pair_state(c) == "searching");
+    assert(pair_state(reboot) != "pending_retry");
+    pair_tick(c,t,1500,{pair_identity(4)});
+    assert(pair_candidates(c) == 1 && pair_writes() == 0);
+    pair_next(c);
+    assert(pair_state(c) == "pairing" && c.discovery_.count == imported.count);
+    DiscoveryRecord saved{};
+    auto pref = global_preferences->make_preference<DiscoveryRecord>(1,true);
+    assert(pref.load(&saved));
+    assert(saved.bulbs[0].light_id == 1 && saved.bulbs[0].did[0] == 4 && saved.bulbs[0].claimed == 0);
+    assert(first.get_light_id() == 0 && known.get_light_id() == 8);
+    pair_tick(c,t,2500,{pair_identity(4)}); assert(pair_writes() > 0);
+    pair_tick(c,t,1500,{independent_status(c.mesh_key_,1,0xff)});
+    assert(pair_state(c) == "success" && first.get_light_id() == 1 && known.get_light_id() == 8);
+    assert(c.discovery_.bulbs[0].claimed == 1 && c.discovery_.bulbs[1].claimed == 3);
+    assert(pref.load(&saved) && saved.bulbs[0].claimed == 1);
+    for (unsigned i = 1; i < imported.count; ++i) {
+        assert(std::memcmp(&imported.bulbs[i], &c.discovery_.bulbs[i], sizeof(DiscoveredBulb)) == 0);
+        assert(std::memcmp(&imported.bulbs[i], &saved.bulbs[i], sizeof(DiscoveredBulb)) == 0);
+    }
+    if (full_span) {
+        const auto ads = test_advertisements.size();
+        pair_next(c); assert(pair_state(c) == "full");
+        pair_tick(c,t,1000); assert(test_advertisements.size() == ads);
+    }
+}
+
+static void test_owner_save_rollback(bool listen)
+{
+    // 0 reproduces the reviewer's next-sync fault; 1 specifically fails the
+    // candidate sync after a successful preflush. Also exercise backend-save.
+    for (int failure : {0,1,2}) {
+        pair_mesh(listen ? 4 : 1); TestController c; esp32_ble_tracker::ESP32BLETracker t;
+        FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+        pair_boot(c,t);
+        if (listen) assert(quiet_import(c,"31323334",{}));
+        const auto before = c.discovery_;
+        if (failure == 2) test_fail_save_key = 1;
+        else test_sync_fail_after = failure;
+        if (listen) receive(c,independent_status(c.mesh_key_,7,0xff));
+        else assert(!identify(c,7));
+        test_sync_fail_after = -1; test_fail_save_key = 0;
+        assert(sensor.state == "storage_error" && c.is_queue_empty());
+        assert(std::memcmp(&before, &c.discovery_, sizeof(DiscoveryRecord)) == 0);
+        DiscoveryRecord durable{};
+        auto pref = global_preferences->make_preference<DiscoveryRecord>(1,true);
+        assert(pref.load(&durable));
+        assert(std::memcmp(&durable, &c.discovery_, sizeof(DiscoveryRecord)) == 0);
+        assert(global_preferences->sync()); // rejected staged data cannot resurrect
+        assert(pref.load(&durable));
+        assert(std::memcmp(&durable, &before, sizeof(DiscoveryRecord)) == 0);
+        TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+        assert(std::memcmp(&reboot.discovery_, &before, sizeof(DiscoveryRecord)) == 0);
+        pair_tick(reboot,rt,31000);
+        assert(test_advertisements.empty());
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1) {
+        test_import_sparse_pair(false); test_import_sparse_pair(true);
+        test_owner_save_rollback(false); test_owner_save_rollback(true);
+    }
+    if (argc > 1) {
+        const std::string regression(argv[1]);
+        if (regression == "import-sparse-pair") { test_import_sparse_pair(false); return 0; }
+        if (regression == "import-full-span-pair") { test_import_sparse_pair(true); return 0; }
+        if (regression == "identify-save-rollback") { test_owner_save_rollback(false); return 0; }
+        if (regression == "listen-save-rollback") { test_owner_save_rollback(true); return 0; }
+    }
     if (argc > 1) {
         const std::string test(argv[1]);
         if (test == "import-sparse-identify") { test_import_sparse_identify(); return 0; }

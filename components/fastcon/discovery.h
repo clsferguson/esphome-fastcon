@@ -13,7 +13,8 @@ namespace esphome
             RECOVERY,
             ENUMERATE,
             DONE,
-            FAILED
+            FAILED,
+            RETAINED // inactive legacy recovery; appended to preserve v1 phase values
         };
 
         struct DiscoveredBulb
@@ -31,7 +32,7 @@ namespace esphome
             uint32_t version{1};
             std::array<uint8_t, 4> key{};
             std::array<uint8_t, 4> configured_key{}; // explicit YAML key before a runtime override
-            uint16_t candidate{0}; // next app key to try, 10000 means exhausted
+            uint16_t candidate{0}; // legacy checkpoint, retained for v1 preference compatibility
             DiscoveryPhase phase{DiscoveryPhase::FACTORY};
             uint8_t count{0};
             uint8_t key_known{0};

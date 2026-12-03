@@ -347,7 +347,7 @@ namespace esphome
                     }
                     else
                     {
-                        if (this->discovery_.phase == DiscoveryPhase::DONE)
+                        if (this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED)
                             ESP_LOGW(TAG, "Steady-state telemetry scan start failed (status %d); retrying next cycle",
                                      (int) param->scan_start_cmpl.status);
                         else
@@ -364,7 +364,7 @@ namespace esphome
                     (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING) &&
                     param->scan_stop_cmpl.status != ESP_BT_STATUS_SUCCESS)
                 {
-                    if (this->discovery_.phase == DiscoveryPhase::DONE)
+                    if (this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED)
                         ESP_LOGW(TAG, "Steady-state telemetry scan stop failed (status %d); retrying next cycle",
                                  (int) param->scan_stop_cmpl.status);
                     else

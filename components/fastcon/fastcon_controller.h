@@ -54,8 +54,8 @@ namespace esphome
                     return false;
 #ifdef USE_FASTCON_DISCOVERY
                 return tracker_ == nullptr || discovery_.phase == DiscoveryPhase::DONE ||
-                       (discovery_.phase == DiscoveryPhase::FACTORY && discovery_stopped_ &&
-                        discovery_.key_known && !discovery_failed_);
+                       (((discovery_.phase == DiscoveryPhase::FACTORY && discovery_stopped_) ||
+                         discovery_.phase == DiscoveryPhase::RETAINED) && discovery_.key_known && !discovery_failed_);
 #else
                 return true;
 #endif
@@ -181,8 +181,6 @@ namespace esphome
             uint8_t probe_id_{1};
             uint8_t factory_round_{0};
             uint16_t discovery_adv_duration_{50};
-            bool recovery_wake_round_{false};
-            bool recovery_wake_sent_{false};
             uint8_t pending_index_{0};
             std::array<bool, 16> enumeration_seen_{};
             std::array<uint64_t, 16> enumeration_macs_{};
@@ -197,7 +195,6 @@ namespace esphome
             uint32_t scan_ended_at_{0};
             bool scan_finished_{false};
             bool restart_discovery_{false};
-            bool heartbeat_seen_{false};
             bool mesh_key_confirmed_{false}; // heartbeat evidence, independent of slot allocation
             // Stop partial FACTORY or FAILED for this boot; clean DONE listens, and restore starts false.
             bool discovery_stopped_{false};

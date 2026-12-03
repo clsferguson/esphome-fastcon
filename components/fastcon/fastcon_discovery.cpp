@@ -209,12 +209,18 @@ namespace esphome
                 return false;
             }
             // Clear Pairing and known-key enumeration are separate owner operations.
-            if (this->tracker_ == nullptr || this->discovery_.phase == DiscoveryPhase::FACTORY ||
+            // A timed-out FACTORY checkpoint is pending state, not active radio work.
+            if (this->tracker_ == nullptr ||
+                (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
                 this->report_pairing_("busy", true);
                 return false;
             }
+            // Retry only the selected saved target. Leaving FACTORY here would
+            // re-enable its expired deadline and legacy multi-target provisioning.
+            if (this->discovery_.phase == DiscoveryPhase::FACTORY)
+                this->discovery_.phase = DiscoveryPhase::RETAINED;
             this->pairing_active_ = true;
             this->pairing_confirmed_ = false;
             this->pairing_started_ = millis();

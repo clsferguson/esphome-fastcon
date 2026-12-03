@@ -1326,6 +1326,128 @@ static void stop_complete(TestController &c, int status)
     c.gap_event_handler(ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT, &p);
 }
 
+static void test_stop_rejection_bounded_failure()
+{
+    for (uint8_t repeats : {1, 3})
+        for (bool missing_raw : {false, true})
+            for (int mode : {0, 1, 2}) // immediate errors, mixed, accepted with no callback
+            {
+                test_stop_advertising_calls = 0;
+                test_stop_advertising_result = ESP_OK;
+                TestController c;
+                c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+                c.set_repeat_count(repeats);
+                c.auto_stop_completion = false;
+                c.auto_raw_completion = !missing_raw;
+                unsigned sent = 0;
+                c.queueCommand(1, c.single_control(1, {0xff}), [&] { ++sent; });
+                c.queueCommand(2, c.single_control(2, {0xff}), [&] { ++sent; });
+                const auto starts = test_start_advertise_calls;
+                c.loop();
+                for (int tick = 0; tick < 6000; ++tick)
+                {
+                    test_stop_advertising_result = mode == 0 || (mode == 1 && test_stop_advertising_calls % 2 == 0) ? 1 : ESP_OK;
+                    test_now += 10;
+                    c.loop();
+                }
+                std::cout << "Stop watchdog (mode " << mode << ", repeat " << unsigned(repeats)
+                          << ", missing raw " << missing_raw << "): " << test_stop_advertising_calls
+                          << " requests in 60000 simulated ms" << std::endl;
+                assert(test_stop_advertising_calls == 24 && "immediate errors and accepted stops share one bounded budget");
+                assert(test_start_advertise_calls == starts + 1 && "unknown radio state must never start another transmission");
+                assert(c.warning && !c.ready() && c.is_queue_empty() && "report failure and discard blocked commands, not queue them forever");
+                assert(!c.queueCommand(3, c.single_control(3, {0xff})) && "new control writes are rejected while radio state is unknown");
+                assert(!c.send_group_scene(2, false, 50, {1, 2}));
+                const auto sent_before = sent;
+                esp_ble_gap_cb_param_t late{};
+                c.gap_event_handler(ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT, &late);
+                c.gap_event_handler(ESP_GAP_BLE_ADV_START_COMPLETE_EVT, &late);
+                assert(sent == sent_before && "a discarded command cannot report sent on a late callback");
+                stop_complete(c, 1);
+                assert(c.warning && !c.ready());
+                stop_complete(c, 0); // Only a confirmed stop can recover without reboot.
+                assert(!c.warning && c.ready() && c.adv_state_ == TestController::AdvertiseState::GAP);
+                c.auto_stop_completion = true;
+                c.auto_raw_completion = true;
+                test_stop_advertising_result = ESP_OK;
+                c.queueCommand(3, c.single_control(3, {0x81}));
+                c.queueCommand(3, c.single_control(3, {0x82}));
+                const auto frames = drain_controls(c);
+                assert(frames.size() == repeats);
+                for (const auto &frame : frames)
+                    assert(frame[1] == 3 && frame[2] == 0x82 && "recovery sends only new, newest writes; no discarded commands replay");
+                assert(c.is_queue_empty() && sent == sent_before);
+            }
+    test_stop_advertising_calls = 0;
+    test_stop_advertising_result = ESP_OK;
+}
+
+static void test_stop_transient_rejection_queue_recovery()
+{
+    for (uint32_t start : {100u, UINT32_MAX - 1000u})
+    {
+        test_now = start;
+        test_stop_advertising_calls = 0;
+        test_stop_advertising_result = ESP_OK;
+        TestController c;
+        c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+        c.queueCommand(1, c.single_control(1, {0xff}));
+        c.queueCommand(2, c.single_control(2, {0x81}));
+        const auto starts = test_start_advertise_calls;
+        c.loop();
+        test_stop_advertising_result = 1;
+        for (int tick = 0; tick < 205; ++tick) { test_now += 10; c.loop(); }
+        assert(test_stop_advertising_calls == 9 && test_start_advertise_calls == starts + 1);
+        assert(c.get_queue_size() == 1 && !c.warning);
+        c.queueCommand(2, c.single_control(2, {0x82}));
+        test_stop_advertising_result = ESP_OK;
+        const auto frames = drain_controls(c);
+        assert(frames.size() == 1 && frames[0][1] == 2 && frames[0][2] == 0x82);
+        assert(c.is_queue_empty() && c.ready() && !c.warning);
+    }
+    test_stop_advertising_calls = 0;
+}
+
+static void test_stop_rejection_blocks_discovery()
+{
+    for (bool steady : {false, true})
+    {
+        test_preferences.clear();
+        test_stop_advertising_calls = 0;
+        test_stop_advertising_result = ESP_OK;
+        TestController c;
+        esp32_ble_tracker::ESP32BLETracker tracker;
+        prepare(c, tracker);
+        c.discovery_.phase = steady ? DiscoveryPhase::DONE : DiscoveryPhase::RECOVERY;
+        c.discovery_.candidate = 123;
+        c.discovery_.count = steady ? 1 : 0;
+        c.discovery_.bulbs[0].claimed = steady;
+        c.discovery_.bulbs[0].light_id = 1;
+        c.auto_stop_completion = false;
+        if (steady) c.queueCommand(1, c.single_control(1, {0xff}));
+        const auto starts = test_start_advertise_calls;
+        c.loop();
+        test_stop_advertising_result = 1;
+        for (int tick = 0; tick < 6000; ++tick) { test_now += 10; c.loop(); tracker.tick(c); }
+        assert(test_stop_advertising_calls == 24 && c.warning && !c.ready());
+        assert(tracker.starts == 0 && test_start_advertise_calls == starts + 1);
+        assert(c.discovery_.candidate == 123 && c.is_queue_empty() && "unknown advertiser must not scan, advance discovery, or queue more probes");
+        // A key change must not bypass the failed-radio interlock.
+        assert(c.apply_mesh_key("31323334"));
+        for (int tick = 0; tick < 2000; ++tick) { test_now += 10; c.loop(); tracker.tick(c); }
+        assert(!c.ready() && tracker.starts == 0 && c.is_queue_empty());
+        assert(test_start_advertise_calls == starts + 1 && test_stop_advertising_calls == 24);
+        stop_complete(c, 0);
+        assert(!c.warning);
+        c.auto_stop_completion = true;
+        test_stop_advertising_result = ESP_OK;
+        round(c, tracker);
+        assert(tracker.starts > 0 && !c.warning && "discovery resumes only after confirmed stop");
+    }
+    test_stop_advertising_calls = 0;
+    test_stop_advertising_result = ESP_OK;
+}
+
 static void test_stop_failed_completion()
 {
     TestController c;
@@ -1363,7 +1485,7 @@ static void test_stop_immediate_failure()
     test_stop_advertising_result = 1;
     for (int i = 0; i < 205; i++) { test_now += 10; c.loop(); }
     assert(test_stop_advertising_calls == 9);
-    assert(c.adv_state_ == TestController::AdvertiseState::ADVERTISING);
+    assert(c.adv_state_ == TestController::AdvertiseState::STOPPING);
     test_stop_advertising_result = ESP_OK;
     test_now += 250; c.loop(); stop_complete(c, 0);
     assert(c.adv_state_ == TestController::AdvertiseState::GAP);
@@ -1375,7 +1497,9 @@ static void test_stop_attempt_cap()
     TestController c;
     begin_stop_test(c);
     for (int i = 0; i < 24; i++) { stop_complete(c, 1); test_now += 250; c.loop(); }
-    assert(test_stop_advertising_calls == 24 && c.adv_state_ == TestController::AdvertiseState::GAP);
+    assert(test_stop_advertising_calls == 24 && c.warning && !c.ready() && c.is_queue_empty());
+    stop_complete(c, 0);
+    assert(c.adv_state_ == TestController::AdvertiseState::GAP && !c.warning);
     test_stop_advertising_result = ESP_OK; test_stop_advertising_calls = 0;
 }
 
@@ -2364,6 +2488,9 @@ int main(int argc, char **argv)
         else if (which == "missing") test_stop_missing_completion();
         else if (which == "immediate") test_stop_immediate_failure();
         else if (which == "cap") test_stop_attempt_cap();
+        else if (which == "stop-bounded") test_stop_rejection_bounded_failure();
+        else if (which == "stop-transient") test_stop_transient_rejection_queue_recovery();
+        else if (which == "stop-discovery") test_stop_rejection_blocks_discovery();
         else if (which == "fade-fairness") test_simultaneous_fade_fairness();
         else if (which == "fade-budget") test_fade_rejection_budget_fairness();
         else if (which == "fade-group-order") test_single_replacement_group_barrier();
@@ -2401,6 +2528,9 @@ int main(int argc, char **argv)
     test_stop_missing_completion();
     test_stop_immediate_failure();
     test_stop_attempt_cap();
+    test_stop_rejection_bounded_failure();
+    test_stop_transient_rejection_queue_recovery();
+    test_stop_rejection_blocks_discovery();
     test_recovery_wake_heartbeat_enumerates();
     test_rejected_key_preserves_factory_retry();
     test_discovery_exit_no_control_frames();

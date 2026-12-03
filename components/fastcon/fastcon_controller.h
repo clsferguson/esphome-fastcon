@@ -50,6 +50,8 @@ namespace esphome
 #endif
             bool ready() const
             {
+                if (adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                    return false;
 #ifdef USE_FASTCON_DISCOVERY
                 return tracker_ == nullptr || discovery_.phase == DiscoveryPhase::DONE ||
                        (discovery_.phase == DiscoveryPhase::FACTORY && discovery_stopped_ &&
@@ -268,6 +270,7 @@ namespace esphome
                 IDLE,
                 ADVERTISING,
                 STOPPING,
+                RADIO_UNKNOWN, // stop budget exhausted; no new radio work until confirmed idle
                 GAP
             };
 
@@ -278,7 +281,6 @@ namespace esphome
             static constexpr uint8_t STOP_MAX_ATTEMPTS = 24;
             uint32_t stop_attempt_at_{0};
             uint8_t stop_attempts_{0};
-            bool stop_retry_pending_{false};
 
             // Protocol implementation
             std::vector<uint8_t> generate_command(uint8_t n, uint32_t light_id_, const std::vector<uint8_t> &data, bool forward = true);

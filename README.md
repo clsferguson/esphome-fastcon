@@ -92,7 +92,7 @@ button:
 
 If the Bluetooth controller rejects an advertisement, the log shows a `fastcon.controller` warning such as `failed to start advertising (status N)`. Without it, a command that never went out would look the same in the logs as one that did.
 
-Advertising stop requests are retried with backoff; after an accepted request, the radio is treated as idle only after confirmation or a bounded number of attempts.
+Advertising stop requests are retried at 250 ms intervals, up to 24 requests, including immediate API errors and accepted requests whose completion fails or never arrives. Only a successful stop completion confirms idle. If the budget is exhausted, the controller reports a component warning, discards blocked commands and rejects new control writes; discovery scans and transmissions are suspended because the radio state is unknown. A late successful stop completion clears the warning and permits new commands (discarded commands are not replayed). Otherwise reboot the controller to recover. These are local stop API requests, not measured over-the-air packets.
 
 The queue keeps at most one pending command per light: a newer command for a light replaces one that is still waiting (including a pending repeat), so stale states never pile up behind each other and lights always end in the latest state.
 

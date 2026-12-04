@@ -432,7 +432,30 @@ namespace esphome
             if (!this->pairing_active_ || millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS ||
                 index <= 0 || static_cast<size_t>(index) > this->pairing_candidates_.size() || this->pairing_confirmed_)
             {
-                this->report_pairing_("Stale index; restart Pair", true);
+                if (this->pairing_active_ && this->pairing_confirmed_)
+                {
+                    // A write may already have reached this bulb: retain the
+                    // pending assignment but revoke the active radio session.
+                    this->end_pairing_("Selection cancelled; press Retry pending", true);
+                    return;
+                }
+                if (this->pairing_active_ && this->pairing_target_ < this->discovery_.count)
+                {
+                    // No SET_KEY was authorized yet. Atomically discard the
+                    // pending reservation so it cannot reappear after reboot.
+                    auto candidate = this->discovery_;
+                    candidate.bulbs[this->pairing_target_] = {};
+                    while (candidate.count && candidate.bulbs[candidate.count - 1].empty()) candidate.count--;
+                    if (!this->save_owner_discovery_(candidate))
+                    {
+                        this->end_pairing_("storage_error", true);
+                        return;
+                    }
+                    this->pairing_target_ = 255;
+                    this->pairing_factory_seen_ = false;
+                }
+                this->report_pairing_(this->pairing_active_ && millis() - this->pairing_started_ < PAIRING_DEADLINE_MS ?
+                    "Invalid index; select then Pair" : "Stale index; restart Pair", true);
                 return;
             }
             const uint8_t slot = this->pairing_target_ < this->discovery_.count ?
@@ -454,32 +477,13 @@ namespace esphome
             candidate.phase = DiscoveryPhase::RETAINED;
             if (!this->save_owner_discovery_(candidate))
             {
-                this->report_pairing_("storage_error", true);
+                // Never leave an earlier selection confirmable after a failed replacement.
+                this->end_pairing_("storage_error", true);
                 return;
             }
             this->pairing_target_ = slot;
             this->pairing_factory_seen_ = true;
             this->report_pairing_("Selected; press Pair", false);
-        }
-
-        bool FastconController::reserve_pairing_()
-        {
-            if (this->pairing_target_ < this->discovery_.count)
-                return this->save_discovery_();
-            const uint8_t index = this->free_bulb_index_();
-            if (this->pairing_candidates_.size() != 1 || index == 255)
-                return false;
-            const uint8_t number = this->allocate_light_id_();
-            if (number == 0)
-                return false;
-            this->pairing_target_ = index;
-            if (index == this->discovery_.count) this->discovery_.count++;
-            auto &bulb = this->discovery_.bulbs[this->pairing_target_];
-            bulb = this->pairing_candidates_.front();
-            bulb.light_id = number;
-            // The complete pending DID/key/number reaches NVS before any radio write.
-            this->discovery_.phase = DiscoveryPhase::RETAINED;
-            return this->save_discovery_();
         }
 
         void FastconController::end_pairing_(const char *state, bool warning)
@@ -589,20 +593,10 @@ namespace esphome
                     this->pairing_confirmed_ = true;
                     this->report_pairing_("pairing", false);
                 }
-                else if (this->pairing_candidates_.size() > 1)
-                    this->report_pairing_("Select a listed DID, then press Pair", true);
                 else if (this->pairing_candidates_.empty())
                     this->end_pairing_("cancelled", true);
-                else if (this->free_bulb_index_() == 255 || this->allocate_light_id_() == 0)
-                    this->report_pairing_("No free slot; back up and review mappings", true);
-                else if (!this->reserve_pairing_())
-                    this->end_pairing_("storage_error", true);
                 else
-                {
-                    this->pairing_confirmed_ = true;
-                    this->pairing_factory_seen_ = true;
-                    this->report_pairing_("pairing", false);
-                }
+                    this->report_pairing_("Select a listed DID, then press Pair", true);
                 return;
             }
             if (this->import_listening_ || this->identify_active_)

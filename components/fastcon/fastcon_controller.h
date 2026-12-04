@@ -213,7 +213,6 @@ namespace esphome
             void expire_owner_session_();
             void reset_owner_io_();
             bool begin_pairing_();
-            bool reserve_pairing_();
             void end_pairing_(const char *state, bool warning);
             void expire_pairing_();
             void report_pairing_(const char *state, bool warning);

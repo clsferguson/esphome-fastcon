@@ -2231,6 +2231,7 @@ static void test_discovery_entities_restore_clear_repair()
     controller.pair_next_bulb();
     round(controller, tracker, factory);
     assert(controller.pairing_candidate_count() == 1);
+    controller.select_pairing_candidate(1); // A sole responder now needs explicit selection before confirmation.
     controller.pair_next_bulb();
     assert(controller.discovery_.count == 1 && controller.discovery_.bulbs[0].light_id == 1 &&
            !controller.discovery_.bulbs[0].claimed);
@@ -2794,6 +2795,7 @@ static void test_issue61_override()
     pair_tick(c,t,5000); assert(test_advertisements.empty());
     pair_next(c); assert(pair_state(c) == "searching");
     pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_candidates(c) == 1);
+    select_pair_candidate(c,1); // A sole responder now needs explicit selection before confirmation.
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     bool found=false;
     for (const auto &ad : test_advertisements) {
@@ -2879,6 +2881,79 @@ static void test_pair_quiet_boot()
 }
 // Issue 62: each distinct factory DID must remain selectable even when all
 // frames come from the same scanner address and duplicates are interleaved.
+static void test_review_single_unselected()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    assert(pair_writes() == 0 && c.discovery_.count == 0);
+    assert(s.state == "Select a listed DID, then press Pair 060504030204");
+    select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    assert(pair_writes() > 0);
+    for (const auto &ad : test_advertisements) {
+        auto body=pair_body(ad);
+        if (((body[0] >> 4) & 7) == 2) assert(body[4] == 4);
+    }
+}
+static void test_review_stale_index()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    select_pair_candidate(c,1); select_pair_candidate(c,17);
+    const std::string invalid_state=pair_state(c);
+    pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
+    assert(pair_writes() == 0);
+    assert(invalid_state == "Invalid index; select then Pair");
+    assert(s.state == "Select a listed DID, then press Pair 060504030204 060504030205");
+    select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
+    assert(pair_writes() > 0);
+    for (const auto &ad : test_advertisements) {
+        auto body=pair_body(ad);
+        if (((body[0] >> 4) & 7) == 2) assert(body[4] == 5);
+    }
+}
+
+static void test_review_invalid_confirmed()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    const auto writes=pair_writes(); assert(writes > 0);
+    select_pair_candidate(c,17);
+    assert(pair_state(c) == "Selection cancelled; press Retry pending");
+    pair_tick(c,t,10000,{pair_identity(4)});
+    assert(pair_writes() == writes && c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 4);
+}
+static void test_review_invalidate_save_failure()
+{
+    for (bool invalid : {true, false}) {
+        pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+        pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+        select_pair_candidate(c,1);
+        test_sync_fail_after=0;
+        select_pair_candidate(c,invalid ? 17 : 2);
+        test_sync_fail_after=-1;
+        assert(pair_state(c) == "storage_error");
+        pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
+        assert(pair_writes() == 0 && pair_state(c) == "pending_retry");
+    }
+}
+static void test_review_stale_index_reboot()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    select_pair_candidate(c,1); select_pair_candidate(c,17);
+    DiscoveryRecord saved{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.count == 0 && "invalid selection must not survive in the pending record");
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    assert(reboot.discovery_.count == 0 && pair_writes() == 0);
+    pair_next(reboot); pair_tick(reboot,rt,2000,{pair_identity(5)});
+    select_pair_candidate(reboot,1); pair_next(reboot); pair_tick(reboot,rt,4000,{pair_identity(5)});
+    assert(pair_writes() > 0);
+}
 static void test_issue62_four_shared_candidates()
 {
     pair_mesh(0);
@@ -2975,7 +3050,7 @@ static void test_issue62_candidate_bound()
         assert(sensor.state.find(did) != std::string::npos);
     }
     select_pair_candidate(c,257);
-    assert(pair_state(c) == "Stale index; restart Pair" && c.discovery_.count == 0 && sensor.state.size() <= 255);
+    assert(pair_state(c) == "Invalid index; select then Pair" && c.discovery_.count == 0 && sensor.state.size() <= 255);
     pair_tick(c,t,1000,{pair_identity(17)});
     assert(pair_state(c) == "Too many candidates; power fewer bulbs and press Pair again" && pair_writes() == 0);
 }
@@ -3061,7 +3136,8 @@ static void pair_stage(TestController &c, esp32_ble_tracker::ESP32BLETracker &t)
 {
     pair_next(c); pair_tick(c,t,1500,{pair_identity(4)});
     assert(pair_candidates(c) == 1 && pair_writes() == 0);
-    pair_next(c); // owner confirms the sole staged DID, not the advertiser MAC
+    select_pair_candidate(c,1); // A sole responder now needs explicit selection before confirmation.
+    pair_next(c); // owner confirms the selected DID, not the advertiser MAC
 }
 static void test_pair_fourth()
 {
@@ -3109,8 +3185,8 @@ static void test_pair_full()
     const auto old = pair_mesh(4);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     pair_next(c); pair_tick(c,t,1500,{pair_identity(5)});
-    pair_next(c);
-    assert(pair_state(c) == "No free slot; back up and review mappings" && pair_writes() == 0);
+    pair_next(c); // Even a sole responder must be explicitly selected before capacity is checked.
+    assert(pair_state(c) == "Select a listed DID, then press Pair" && pair_writes() == 0);
     select_pair_candidate(c,1);
     assert(pair_state(c) == "No free slot; back up and review mappings" && c.warning && pair_writes() == 0);
     assert(c.discovery_.count == 4); pair_stable(old,c);
@@ -3664,6 +3740,7 @@ static void test_import_sparse_pair(bool full_span)
     assert(pair_state(reboot) != "pending_retry");
     pair_tick(c,t,1500,{pair_identity(4)});
     assert(pair_candidates(c) == 1 && pair_writes() == 0);
+    select_pair_candidate(c,1); // A sole responder now needs explicit selection before confirmation.
     pair_next(c);
     assert(pair_state(c) == "pairing" && c.discovery_.count == imported.count);
     DiscoveryRecord saved{};
@@ -3844,6 +3921,11 @@ int main(int argc, char **argv)
         test_pair_disabled_wrap();
         test_pair_pending_dedup();
         test_pair_quiet_boot();
+        test_review_single_unselected();
+        test_review_stale_index();
+        test_review_stale_index_reboot();
+        test_review_invalidate_save_failure();
+        test_review_invalid_confirmed();
         test_issue62_four_shared_candidates();
         test_issue62_timeout_without_selection();
         test_issue62_overflow_candidates();
@@ -3891,6 +3973,11 @@ int main(int argc, char **argv)
         if (which == "pair-disabled-wrap") { test_pair_disabled_wrap(); return 0; }
         if (which == "pair-pending-dedup") { test_pair_pending_dedup(); return 0; }
         if (which == "pair-quiet-boot") { test_pair_quiet_boot(); return 0; }
+        if (which == "review-single-unselected") { test_review_single_unselected(); return 0; }
+        if (which == "review-stale-index") { test_review_stale_index(); return 0; }
+        if (which == "review-stale-index-reboot") { test_review_stale_index_reboot(); return 0; }
+        if (which == "review-invalidate-save-failure") { test_review_invalidate_save_failure(); return 0; }
+        if (which == "review-invalid-confirmed") { test_review_invalid_confirmed(); return 0; }
         if (which == "issue62-four-candidates") { test_issue62_four_shared_candidates(); return 0; }
         if (which == "issue62-timeout-unselected") { test_issue62_timeout_without_selection(); return 0; }
         if (which == "issue62-overflow-candidates") { test_issue62_overflow_candidates(); return 0; }

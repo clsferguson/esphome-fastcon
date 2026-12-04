@@ -307,7 +307,7 @@ button:
 
 | Situation | Action | Result |
 | --- | --- | --- |
-| Factory-new bulb, never added to an app | Pair next bulb → power on that bulb → check its DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
+| Factory-new bulb, never added to an app | Pair next bulb → power on → select its listed DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
 | App-paired bulbs; you know the app's current key and numbers | [Get the key with ADB](#finding-your-mesh-key-fallback), then `fastcon.import_mesh` with `replace_existing: true` and `light_ids` | Quiet takeover: saves that existing key and your mappings, with zero radio commands. |
 | App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | WAKE during its boot window permits SET_KEY to replace its old key. Firmware timing still needs field validation. |
 | Whole working mesh moving to a new controller | Copy the old controller's **Mesh Key** and **Paired Lights** slot/number mapping into `fastcon.import_mesh`, with `replace_existing: true` | Keeps the bulbs' existing key; no bulb re-keying or lighting. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh). |
@@ -444,7 +444,9 @@ api:
             index: !lambda 'return index;'
 ```
 
-Call the resulting ESPHome device action with the 1-based position of the DID in the space-separated Pairing State list (count from the left), then press Pair next bulb. The list is shown while choosing and replaced by the selected DID after selection. An index belongs only to the current session; re-read the list after restarting.
+Call the resulting ESPHome device action with the 1-based position of the DID in the space-separated Pairing State list (count from the left), then press Pair next bulb. **Selection is required even if only one DID is listed.** The list is shown while choosing and replaced by the selected DID after selection. An index belongs only to the current session; re-read the list after restarting.
+
+No dynamic select entity is provided. ESPHome sends select options with entity information at subscription; already-connected Home Assistant clients may not see runtime option changes until reconnect. Use Pairing State plus `fastcon.select_pairing_candidate`, then Pair next to confirm.
 
 1. **Start → power-cycle → stage.** Press Pair next bulb before cycling the shared circuit. The Pairing State sensor lists up to 16 distinct eligible factory DIDs in index order; duplicate advertisements and already-claimed DIDs do not create entries. The advertiser MAC is not the identity.
 2. **Select → confirm.** Call `fastcon.select_pairing_candidate` with the 1-based index from the current list, then press Pair next bulb to authorize the write. Selection persists the selected DID, slot, number and current key before any SET_KEY. Never choose by signal strength or assume the first DID is the intended bulb. Repeat for each bulb.
@@ -565,9 +567,11 @@ The table lists the **base value**; staged factory DID(s) can follow it in the s
 | `Select index; then press Pair` | Eligible DIDs are listed in 1-based order. | Call the selection action, then press Pair. |
 | `Slots limited; select index` | Responders exceed free slots. | Select an intended DID; preserve existing mappings. |
 | `Selected; press Pair` | The displayed selected DID is durably pending. | Press Pair to authorize its write. |
-| `Select a listed DID, then press Pair` | Pair was pressed with multiple candidates and no selection. | Select by index, then press Pair. |
+| `Select a listed DID, then press Pair` | Pair was pressed with one or more candidates and no selection. | Select by index, then press Pair. |
 | `No free slot; back up and review mappings` | Selection could not reserve capacity. | Back up mappings before clearing or adjusting capacity. |
-| `Stale index; restart Pair` | The index is invalid, expired, or selection is not available. | Restart and use the current list. |
+| `Invalid index; select then Pair` | The requested index is invalid; any unconfirmed selection was removed. | Select a current listed DID, then press Pair. |
+| `Stale index; restart Pair` | No selection session is available, or the window expired. | Restart and use the current list. |
+| `Selection cancelled; press Retry pending` | A selection request arrived after authorization; the radio session was stopped but its pending assignment remains. | Retry the saved target after checking it. |
 | `stale selection; power-cycle the selected bulb` | Other DIDs appeared during retry, but the saved target has not appeared. | Power-cycle the selected bulb. |
 | `Selected bulb seen; wait for pairing` | The selected target has appeared during retry. | Wait for confirmation. |
 | `Too many candidates; power fewer bulbs and press Pair again` | More than 16 unique candidates responded. | Reduce responders and restart. |

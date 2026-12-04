@@ -309,7 +309,7 @@ button:
 | --- | --- | --- |
 | Factory-new bulb, never added to an app | Pair next bulb → power on → select its listed DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
 | App-paired bulbs; you know the app's current key and numbers | [Get the key with ADB](#finding-your-mesh-key-fallback), then `fastcon.import_mesh` with `replace_existing: true` and `light_ids` | Quiet takeover: saves that existing key and your mappings, with zero radio commands. |
-| App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | WAKE during its boot window permits SET_KEY to replace its old key. Firmware timing still needs field validation. |
+| App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | A boot-window attempt may permit SET_KEY to replace its old key; acceptance on the field model still needs validation. |
 | Whole working mesh moving to a new controller | Copy the old controller's **Mesh Key** and **Paired Lights** slot/number mapping into `fastcon.import_mesh`, with `replace_existing: true` | Keeps the bulbs' existing key; no bulb re-keying or lighting. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh). |
 | You know the key/number but not which physical bulb it is | Run [Identify](#explicit-per-light-identify-and-visible-confirmation) for that one address | Turns that address on at full brightness; you can confirm what you personally saw. |
 | A saved assignment is pending | Retry pending; power-cycle only that target if needed. If it stays silent after `timeout_pending`, see [Identify and visible confirmation](#explicit-per-light-identify-and-visible-confirmation). | Resumes one saved DID/key/number without clearing other slots. |
@@ -333,6 +333,12 @@ The app **rotates its mesh key on add/room changes** ([AdysTech's protocol refer
 **Route B — RE-PAIR the bulb to the controller: replace its saved key.** The same reference (§2.9) describes a short pairing window on **every power-on**. WAKE heard during that window allows a following SET_KEY to replace the saved key. If your bulb has a documented physical reset, that works too; on the reference bulbs there is no such switch, and a plain reboot **without WAKE keeps the old key**.
 
 Keep the app closed, press **Pair next bulb**, then power-cycle the bulb or its shared circuit. Select its DID using the indexed action above and press Pair again. This uses the controller's retained shared key instead of the app's key. The boot-window timing still needs field validation; retry the saved target if necessary.
+
+### Physical reclaim of previously keyed lights
+
+A field capture of a previously keyed flood powered on during a pairing session showed factory-identity frames with the factory key tail. Its boot opportunity is short: the observed WAKE burst ended about 7.6 seconds after power-on; this is not a measurement of the exact factory-window duration. A bulb that missed the window sent no further FastCon frames for hours. Outside that boot window, observed keyed bulbs sent only device-key frames, not factory identity frames (manufacturer ID `0xFFF0`). These observations do not establish that all four floods will accept a new key, nor a precise window duration or a model-specific reset procedure. Physical acceptance and individual control remain to be verified on the field model.
+
+Start Pair before power-cycling the intended bulb or shared circuit. Select the intended DID explicitly and press Pair again; if the selected DID is missed, Retry pending retains it and guides another power cycle. If no eligible identity appears, the terminal message gives elapsed seconds and WAKE commands scheduled (software requests, not confirmed over-air transmissions). If a model never exposes an eligible identity or does not accept the write, physical reclaim is not demonstrated; repeated passive listening or a plain reboot outside the window cannot recover its unknown key. A known-key backup is the preferred quiet recovery: use [import_mesh](#quiet-transfer-of-an-existing-working-mesh) with the saved key and mappings, without re-keying or lighting the bulbs. No universal physical reset or recovery method is established for unsupported models.
 
 ### Flashing four lights once
 
@@ -579,7 +585,7 @@ The table lists the **base value**; staged factory DID(s) can follow it in the s
 | `Window expired; press Retry pending and power-cycle selected bulb` | The selected target remains pending. | Retry and power-cycle it. |
 | `Selection retained; press Retry pending and power-cycle selected bulb` | A pending selection was restored. | Retry and power-cycle it. |
 | `Retry active; power-cycle selected bulb` | A retry window is open. | Power-cycle the selected bulb. |
-| `No bulb found; press Pair and power-cycle bulbs` | No eligible DID appeared. | Restart Pair and power-cycle. |
+| `No bulb found; <seconds> s, <count> WAKE scheduled; press Pair and power-cycle bulbs` | No eligible DID appeared; counts are software requests, not confirmed transmissions. | Restart Pair and power-cycle. |
 | `pairing` | You confirmed one DID and its pending slot/number is saved. Keying/probing is authorized within the remaining session. | Wait for `success` or a terminal outcome; another Pair next press cancels. |
 | `success` | Eligible independent status confirmed the saved key/number and the slot was bound. | Use the light or start Pair next for another bulb. |
 | `cancelled` | You cancelled before any target was staged; records are unchanged. | Start again when ready. |

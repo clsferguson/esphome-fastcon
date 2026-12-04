@@ -53,6 +53,8 @@ namespace esphome
             bool import_mesh(const std::string &key, const std::vector<uint8_t> &light_ids, bool replace_existing);
             bool identify_light(uint8_t light_id, bool confirm_visible = false);
             const std::string &pairing_state() const { return pairing_state_; }
+            uint32_t pairing_elapsed_seconds() const { return pairing_elapsed_seconds_; }
+            uint8_t pairing_wakes_scheduled() const { return pairing_wakes_; }
             bool pairing_active() const { return pairing_active_; }
             size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
             const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
@@ -206,6 +208,7 @@ namespace esphome
             uint8_t pairing_wakes_{0};
             uint8_t pairing_writes_{0};
             uint32_t pairing_started_{0};
+            uint32_t pairing_elapsed_seconds_{0};
             bool import_listening_{false};
             bool import_status_seen_{false};
             bool identify_active_{false};

@@ -3138,6 +3138,7 @@ static void test_issue62_selection_survives_restart()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
+    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205");
     const auto writes=pair_writes(); retry_pair(c);
     assert(sensor.state == "Retry active; power-cycle selected bulb selected=060504030205");
     pair_tick(c,t,5000,{pair_identity(5)});
@@ -3146,6 +3147,35 @@ static void test_issue62_selection_survives_restart()
         const auto body=pair_body(ad);
         if (((body[0] >> 4) & 7) == 2) assert(body[4] == 5);
     }
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
+    FastconPairingSensor restored; restored.set_controller(&reboot); reboot.set_pairing_sensor(&restored);
+    pair_boot(reboot,rt);
+    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205");
+    retry_pair(reboot); pair_tick(reboot,rt,35000,{pair_identity(4)});
+    assert(pair_state(reboot) == "timeout_pending");
+    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(reboot.discovery_.bulbs[0].did[0] == 5);
+}
+
+static void test_issue63_no_eligible_terminal()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    pair_next(c); pair_tick(c,t,35000);
+    assert(pair_state(c) == "no_eligible_identity");
+    assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled; press Pair and power-cycle bulbs");
+    pair_mesh(0);
+    TestController d; esp32_ble_tracker::ESP32BLETracker dt; pair_boot(d,dt);
+    pair_next(d); pair_tick(d,dt,35000,{pair_identity(4)});
+    assert(pair_state(d) == "Window expired; press Pair and power-cycle bulbs, then select a DID");
+    pair_mesh(0);
+    TestController e; esp32_ble_tracker::ESP32BLETracker et; pair_boot(e,et);
+    FastconPairingSensor quiet; quiet.set_controller(&e); e.set_pairing_sensor(&quiet);
+    pair_next(e); esp32_ble::test_ble.active = false;
+    pair_tick(e,et,35000); esp32_ble::test_ble.active = true;
+    assert(pair_state(e) == "no_eligible_identity");
+    assert(quiet.state == "No bulb found; 30 s, 0 WAKE scheduled; press Pair and power-cycle bulbs");
 }
 
 static void test_pair_shared_mac()
@@ -3962,6 +3992,7 @@ int main(int argc, char **argv)
         test_issue62_reboot_after_lost_confirmation();
         test_issue62_stale_selection();
         test_issue62_selection_survives_restart();
+        test_issue63_no_eligible_terminal();
         test_pair_shared_mac();
         test_pair_fourth();
         test_pair_repeated();
@@ -4014,6 +4045,7 @@ int main(int argc, char **argv)
         if (which == "issue62-candidate-bound") { test_issue62_candidate_bound(); return 0; }
         if (which == "issue62-reboot-after-lost-confirmation") { test_issue62_reboot_after_lost_confirmation(); return 0; }
         if (which == "issue62-stale-selection") { test_issue62_stale_selection(); return 0; }
+        if (which == "issue63-no-eligible-terminal") { test_issue63_no_eligible_terminal(); return 0; }
         if (which == "issue62-selection-survives-restart") { test_issue62_selection_survives_restart(); return 0; }
         if (which == "pair-shared-mac") { test_pair_shared_mac(); return 0; }
         if (which == "pair-fourth") { test_pair_fourth(); return 0; }

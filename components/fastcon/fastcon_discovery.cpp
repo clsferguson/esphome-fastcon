@@ -436,7 +436,7 @@ namespace esphome
                 {
                     // A write may already have reached this bulb: retain the
                     // pending assignment but revoke the active radio session.
-                    this->end_pairing_("Selection cancelled; press Retry pending", true);
+                    this->end_pairing_("Selection unchanged; Retry pending to confirm or Clear Pairing to discard", true);
                     return;
                 }
                 if (this->pairing_active_ && this->pairing_target_ < this->discovery_.count)
@@ -448,9 +448,11 @@ namespace esphome
                     while (candidate.count && candidate.bulbs[candidate.count - 1].empty()) candidate.count--;
                     if (!this->save_owner_discovery_(candidate))
                     {
-                        this->end_pairing_("storage_error", true);
+                        this->pairing_selection_save_failed_ = true;
+                        this->report_pairing_("storage_error", true);
                         return;
                     }
+                    this->pairing_selection_save_failed_ = false;
                     this->pairing_target_ = 255;
                     this->pairing_factory_seen_ = false;
                 }
@@ -478,9 +480,11 @@ namespace esphome
             if (!this->save_owner_discovery_(candidate))
             {
                 // Never leave an earlier selection confirmable after a failed replacement.
-                this->end_pairing_("storage_error", true);
+                this->pairing_selection_save_failed_ = true;
+                this->report_pairing_("storage_error", true);
                 return;
             }
+            this->pairing_selection_save_failed_ = false;
             this->pairing_target_ = slot;
             this->pairing_factory_seen_ = true;
             this->report_pairing_("Selected; press Pair", false);
@@ -554,6 +558,7 @@ namespace esphome
                 this->discovery_.phase = DiscoveryPhase::RETAINED;
             this->pairing_active_ = true;
             this->pairing_confirmed_ = false;
+            this->pairing_selection_save_failed_ = false;
             this->pairing_started_ = millis();
             this->pairing_round_ = 0;
             this->pairing_wakes_ = 0;
@@ -588,6 +593,8 @@ namespace esphome
                     return; // the next loop reports expiry; never authorize after the deadline
                 if (this->pairing_confirmed_)
                     this->end_pairing_("cancelled_pending", true);
+                else if (this->pairing_selection_save_failed_)
+                    this->report_pairing_("storage_error", true);
                 else if (this->pairing_target_ < this->discovery_.count)
                 {
                     this->pairing_confirmed_ = true;
@@ -729,9 +736,9 @@ namespace esphome
                 unsigned free_slots = 0;
                 for (uint8_t i = 0; i < this->max_lights_; i++)
                     if (i >= this->discovery_.count || this->discovery_.bulbs[i].empty()) free_slots++;
-                this->report_pairing_(this->pairing_candidates_.size() > free_slots ?
-                    "Slots limited; select index" :
-                    "Select index; then press Pair", false);
+                this->report_pairing_(this->pairing_selection_save_failed_ ? "storage_error" :
+                    this->pairing_candidates_.size() > free_slots ? "Slots limited; select index" :
+                    "Select index; then press Pair", this->pairing_selection_save_failed_);
             }
             return true;
         }

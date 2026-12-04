@@ -199,6 +199,7 @@ namespace esphome
             std::vector<DiscoveredBulb> pairing_candidates_; // session only; at most 16 distinct DIDs
             bool pairing_active_{false};
             bool pairing_confirmed_{false};
+            bool pairing_selection_save_failed_{false}; // never confirm a stale target after a failed save
             bool pairing_factory_seen_{false};
             uint8_t pairing_target_{255};
             uint8_t pairing_round_{0};

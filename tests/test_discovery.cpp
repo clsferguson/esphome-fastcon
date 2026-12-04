@@ -2915,6 +2915,26 @@ static void test_review_stale_index()
     }
 }
 
+static void test_review_stale_index_confirmed()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    const auto writes=pair_writes(); assert(writes > 0);
+    const auto saved=c.discovery_;
+    select_pair_candidate(c,17);
+    assert(std::memcmp(&saved,&c.discovery_,sizeof(saved)) == 0);
+    assert(s.state == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=060504030204");
+    pair_tick(c,t,10000,{pair_identity(4),pair_identity(5)});
+    assert(pair_writes() == writes);
+    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
+    assert(pair_writes() > writes);
+    for (const auto &ad : test_advertisements) {
+        auto body=pair_body(ad);
+        if (((body[0] >> 4) & 7) == 2) assert(body[4] == 4);
+    }
+}
 static void test_review_invalid_confirmed()
 {
     pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
@@ -2922,7 +2942,7 @@ static void test_review_invalid_confirmed()
     select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     const auto writes=pair_writes(); assert(writes > 0);
     select_pair_candidate(c,17);
-    assert(pair_state(c) == "Selection cancelled; press Retry pending");
+    assert(pair_state(c) == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard");
     pair_tick(c,t,10000,{pair_identity(4)});
     assert(pair_writes() == writes && c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 4);
 }
@@ -2936,8 +2956,14 @@ static void test_review_invalidate_save_failure()
         select_pair_candidate(c,invalid ? 17 : 2);
         test_sync_fail_after=-1;
         assert(pair_state(c) == "storage_error");
-        pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
-        assert(pair_writes() == 0 && pair_state(c) == "pending_retry");
+        pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5),pair_identity(6)});
+        assert(pair_writes() == 0 && pair_state(c) == "storage_error");
+        select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
+        assert(pair_writes() > 0);
+        for (const auto &ad : test_advertisements) {
+            auto body=pair_body(ad);
+            if (((body[0] >> 4) & 7) == 2) assert(body[4] == 5);
+        }
     }
 }
 static void test_review_stale_index_reboot()
@@ -3926,6 +3952,7 @@ int main(int argc, char **argv)
         test_review_stale_index_reboot();
         test_review_invalidate_save_failure();
         test_review_invalid_confirmed();
+        test_review_stale_index_confirmed();
         test_issue62_four_shared_candidates();
         test_issue62_timeout_without_selection();
         test_issue62_overflow_candidates();
@@ -3978,6 +4005,7 @@ int main(int argc, char **argv)
         if (which == "review-stale-index-reboot") { test_review_stale_index_reboot(); return 0; }
         if (which == "review-invalidate-save-failure") { test_review_invalidate_save_failure(); return 0; }
         if (which == "review-invalid-confirmed") { test_review_invalid_confirmed(); return 0; }
+        if (which == "review-stale-index-confirmed") { test_review_stale_index_confirmed(); return 0; }
         if (which == "issue62-four-candidates") { test_issue62_four_shared_candidates(); return 0; }
         if (which == "issue62-timeout-unselected") { test_issue62_timeout_without_selection(); return 0; }
         if (which == "issue62-overflow-candidates") { test_issue62_overflow_candidates(); return 0; }

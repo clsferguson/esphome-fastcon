@@ -149,6 +149,14 @@ class DiscoveryConfigTest(unittest.TestCase):
         config = copy.deepcopy(BASE)
         self.validate(config, True, "fastcon.pair_next_bulb")
 
+    def test_select_pairing_candidate_action(self):
+        config = copy.deepcopy(BASE)
+        config["button"][1]["on_press"] = [{"fastcon.select_pairing_candidate": {"index": 3}}]
+        self.validate(config, True)
+        for index in (0, 17):
+            config["button"][1]["on_press"] = [{"fastcon.select_pairing_candidate": {"index": index}}]
+            self.validate(config, False)
+
     def test_pairing_action_controller_id(self):
         config = copy.deepcopy(BASE)
         config["fastcon"]["id"] = "my_bridge"

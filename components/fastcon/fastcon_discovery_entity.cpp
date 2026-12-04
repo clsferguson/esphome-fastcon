@@ -49,10 +49,26 @@ namespace esphome
             if (this->controller_ == nullptr)
                 return;
             std::string state = this->controller_->pairing_state();
+            if (state == "timeout_pending")
+                state = "Window expired; press Retry pending and power-cycle selected bulb";
+            else if (state == "pending_retry")
+                state = "Selection retained; press Retry pending and power-cycle selected bulb";
+            else if (state == "no_eligible_identity")
+                state = "No bulb found; press Pair and power-cycle bulbs";
+            else if (state == "retrying")
+                state = "Retry active; power-cycle selected bulb";
+            if (const auto *selected = this->controller_->pairing_selected())
+            {
+                char did[32];
+                snprintf(did, sizeof(did), " selected=%02x%02x%02x%02x%02x%02x", selected->did[5], selected->did[4],
+                         selected->did[3], selected->did[2], selected->did[1], selected->did[0]);
+                state += did;
+            }
+            if (this->controller_->pairing_active() && this->controller_->pairing_selected() == nullptr)
             for (const auto &candidate : this->controller_->pairing_candidates())
             {
-                char did[24];
-                snprintf(did, sizeof(did), " %02x:%02x:%02x:%02x:%02x:%02x", candidate.did[5], candidate.did[4],
+                char did[16];
+                snprintf(did, sizeof(did), " %02x%02x%02x%02x%02x%02x", candidate.did[5], candidate.did[4],
                          candidate.did[3], candidate.did[2], candidate.did[1], candidate.did[0]);
                 state += did;
             }

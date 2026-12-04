@@ -96,6 +96,9 @@ AssignMembersAction = fastcon_ns.class_(
 PairNextBulbAction = fastcon_ns.class_(
     "PairNextBulbAction", automation.Action, cg.Parented.template(FastconController)
 )
+SelectPairingCandidateAction = fastcon_ns.class_(
+    "SelectPairingCandidateAction", automation.Action, cg.Parented.template(FastconController)
+)
 RetryPendingAction = fastcon_ns.class_(
     "RetryPendingAction", automation.Action, cg.Parented.template(FastconController)
 )
@@ -412,6 +415,21 @@ PAIRING_ACTION_SCHEMA = cv.Schema({cv.GenerateID(): cv.use_id(FastconController)
 async def pair_next_bulb_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
+    return var
+
+
+@automation.register_action(
+    "fastcon.select_pairing_candidate", SelectPairingCandidateAction,
+    cv.Schema({
+        cv.GenerateID(): cv.use_id(FastconController),
+        cv.Required("index"): cv.templatable(cv.int_range(min=1, max=16)),
+    }), synchronous=True,
+)
+async def select_pairing_candidate_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    index = await cg.templatable(config["index"], args, cg.int32)
+    cg.add(var.set_index(index))
     return var
 
 

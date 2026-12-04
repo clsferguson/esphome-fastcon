@@ -47,13 +47,23 @@ namespace esphome
             const DiscoveryRecord &discovery_record() const { return discovery_; }
             void clear_pairing();
             void pair_next_bulb();
+            void select_pairing_candidate(int32_t index);
             void retry_pending();
             bool confirm_manual_bulb(uint8_t light_id);
             bool import_mesh(const std::string &key, const std::vector<uint8_t> &light_ids, bool replace_existing);
             bool identify_light(uint8_t light_id, bool confirm_visible = false);
             const std::string &pairing_state() const { return pairing_state_; }
+            bool pairing_active() const { return pairing_active_; }
             size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
             const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
+            const DiscoveredBulb *pairing_selected() const {
+                if (pairing_target_ < discovery_.count && discovery_.bulbs[pairing_target_].pending())
+                    return &discovery_.bulbs[pairing_target_];
+                if (pairing_state_ == "pending_retry")
+                    for (uint8_t i = 0; i < discovery_.count; i++)
+                        if (discovery_.bulbs[i].pending()) return &discovery_.bulbs[i];
+                return nullptr;
+            }
             void set_pairing_sensor(FastconPairingSensor *sensor) { pairing_sensor_ = sensor; }
             void set_mac_sensor(FastconMacSensor *sensor) { mac_sensor_ = sensor; }
             void set_key_sensor(FastconKeySensor *sensor) { key_sensor_ = sensor; }
@@ -186,7 +196,7 @@ namespace esphome
             static constexpr uint8_t PAIRING_MAX_WRITES = 3;
             FastconPairingSensor *pairing_sensor_{nullptr};
             std::string pairing_state_{"idle"};
-            std::vector<DiscoveredBulb> pairing_candidates_; // max two: enough to prove ambiguity
+            std::vector<DiscoveredBulb> pairing_candidates_; // session only; at most 16 distinct DIDs
             bool pairing_active_{false};
             bool pairing_confirmed_{false};
             bool pairing_factory_seen_{false};
@@ -364,6 +374,19 @@ namespace esphome
             {
 #ifdef USE_FASTCON_DISCOVERY
                 this->parent_->pair_next_bulb();
+#endif
+            }
+        };
+
+        template <typename... Ts>
+        class SelectPairingCandidateAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            TEMPLATABLE_VALUE(int32_t, index)
+            void play(const Ts &...x) override
+            {
+#ifdef USE_FASTCON_DISCOVERY
+                this->parent_->select_pairing_candidate(this->index_.value(x...));
 #endif
             }
         };

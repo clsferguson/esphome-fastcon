@@ -427,6 +427,41 @@ namespace esphome
                 this->pairing_sensor_->refresh();
         }
 
+        void FastconController::select_pairing_candidate(int32_t index)
+        {
+            if (!this->pairing_active_ || millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS ||
+                index <= 0 || static_cast<size_t>(index) > this->pairing_candidates_.size() || this->pairing_confirmed_)
+            {
+                this->report_pairing_("Stale index; restart Pair", true);
+                return;
+            }
+            const uint8_t slot = this->pairing_target_ < this->discovery_.count ?
+                this->pairing_target_ : this->free_bulb_index_();
+            const uint8_t number = slot < this->discovery_.count && !this->discovery_.bulbs[slot].empty() ?
+                this->discovery_.bulbs[slot].light_id : this->allocate_light_id_();
+            if (slot == 255 || number == 0)
+            {
+                this->report_pairing_("No free slot; back up and review mappings", true);
+                return;
+            }
+            // The selected target uses an ordinary v1 pending entry (claimed=0);
+            // no new byte or provenance value is used. The clear-notice marker is
+            // dismissed before the session starts; its marker is not reused here.
+            auto candidate = this->discovery_;
+            if (slot == candidate.count) candidate.count++;
+            candidate.bulbs[slot] = this->pairing_candidates_[index - 1];
+            candidate.bulbs[slot].light_id = number;
+            candidate.phase = DiscoveryPhase::RETAINED;
+            if (!this->save_owner_discovery_(candidate))
+            {
+                this->report_pairing_("storage_error", true);
+                return;
+            }
+            this->pairing_target_ = slot;
+            this->pairing_factory_seen_ = true;
+            this->report_pairing_("Selected; press Pair", false);
+        }
+
         bool FastconController::reserve_pairing_()
         {
             if (this->pairing_target_ < this->discovery_.count)
@@ -467,12 +502,9 @@ namespace esphome
 
         void FastconController::expire_pairing_()
         {
-            if (!this->pairing_confirmed_ && this->pairing_candidates_.size() > 1)
-                this->end_pairing_("ambiguous", true);
-            else if (!this->pairing_confirmed_ && this->pairing_candidates_.empty())
-                this->end_pairing_("no_eligible_identity", true);
-            else if (!this->reserve_pairing_())
-                this->end_pairing_("storage_error", true);
+            if (!this->pairing_confirmed_ && this->pairing_target_ >= this->discovery_.count)
+                this->end_pairing_(this->pairing_candidates_.empty() ? "no_eligible_identity" :
+                    "Window expired; press Pair and power-cycle bulbs, then select a DID", true);
             else
                 this->end_pairing_("timeout_pending", true);
         }
@@ -552,10 +584,17 @@ namespace esphome
                     return; // the next loop reports expiry; never authorize after the deadline
                 if (this->pairing_confirmed_)
                     this->end_pairing_("cancelled_pending", true);
+                else if (this->pairing_target_ < this->discovery_.count)
+                {
+                    this->pairing_confirmed_ = true;
+                    this->report_pairing_("pairing", false);
+                }
                 else if (this->pairing_candidates_.size() > 1)
-                    this->end_pairing_("ambiguous", true);
+                    this->report_pairing_("Select a listed DID, then press Pair", true);
                 else if (this->pairing_candidates_.empty())
                     this->end_pairing_("cancelled", true);
+                else if (this->free_bulb_index_() == 255 || this->allocate_light_id_() == 0)
+                    this->report_pairing_("No free slot; back up and review mappings", true);
                 else if (!this->reserve_pairing_())
                     this->end_pairing_("storage_error", true);
                 else
@@ -588,10 +627,16 @@ namespace esphome
                     this->report_pairing_("pending_retry", true);
                     return;
                 }
+            // Imported slot maps retain their existing full-capacity interlock.
+            // Pairing-created maps may still list an excess factory responder.
             if (this->free_bulb_index_() == 255 || this->allocate_light_id_() == 0)
             {
-                this->report_pairing_("full", true);
-                return;
+                for (uint8_t i = 0; i < this->discovery_.count; i++)
+                    if (this->discovery_.bulbs[i].claimed == 3)
+                    {
+                        this->report_pairing_("full", true);
+                        return;
+                    }
             }
             this->begin_pairing_();
         }
@@ -650,30 +695,49 @@ namespace esphome
                 {
                     if (this->discovery_.bulbs[i].claimed)
                     {
-                        // No record or MAC changes, and certainly no re-keying.
-                        if (!this->pairing_confirmed_ && this->pairing_candidates_.empty())
-                            this->end_pairing_("already_claimed", true);
+                        // Already-owned responders are expected on a shared circuit.
+                        // Ignore them; they must not end the session or be re-keyed.
+                        if (this->pairing_confirmed_ && !this->pairing_factory_seen_)
+                            this->report_pairing_("stale selection; power-cycle the selected bulb", true);
                     }
-                    else if (this->pairing_target_ == i && this->pairing_confirmed_)
+                    else if (this->pairing_target_ == i)
+                    {
                         this->pairing_factory_seen_ = true;
+                        if (this->pairing_confirmed_ && this->pairing_state_ == "stale selection; power-cycle the selected bulb")
+                            this->report_pairing_("Selected bulb seen; wait for pairing", false);
+                    }
                     else
                         this->end_pairing_("pending_retry", true);
                     return true;
                 }
-            // Once explicitly selected, unrelated identities cannot change the target.
+            // A retry may encounter other factory identities first; they must not
+            // authorize a write to the saved target or silently replace it.
             if (this->pairing_confirmed_)
+            {
+                if (!this->pairing_factory_seen_)
+                    this->report_pairing_("stale selection; power-cycle the selected bulb", true);
                 return true;
+            }
             for (const auto &candidate : this->pairing_candidates_)
                 if (candidate.did == did)
                     return true;
-            // Two distinct DIDs already prove ambiguity; bounded storage, never by MAC.
-            if (this->pairing_candidates_.size() < 2)
+            // Bound RAM use without silently discarding an eligible identity.
+            if (this->pairing_candidates_.size() == 16)
+            {
+                this->end_pairing_("Too many candidates; power fewer bulbs and press Pair again", true);
+                return true;
+            }
             {
                 DiscoveredBulb candidate{};
                 candidate.did = did;
                 candidate.mac = mac;
                 this->pairing_candidates_.push_back(candidate);
-                this->report_pairing_(this->pairing_candidates_.size() == 1 ? "confirm_target" : "multiple_candidates", false);
+                unsigned free_slots = 0;
+                for (uint8_t i = 0; i < this->max_lights_; i++)
+                    if (i >= this->discovery_.count || this->discovery_.bulbs[i].empty()) free_slots++;
+                this->report_pairing_(this->pairing_candidates_.size() > free_slots ?
+                    "Slots limited; select index" :
+                    "Select index; then press Pair", false);
             }
             return true;
         }

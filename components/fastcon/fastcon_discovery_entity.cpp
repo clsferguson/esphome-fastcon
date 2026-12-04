@@ -54,7 +54,13 @@ namespace esphome
             else if (state == "pending_retry")
                 state = "Selection retained; press Retry pending and power-cycle selected bulb";
             else if (state == "no_eligible_identity")
-                state = "No bulb found; press Pair and power-cycle bulbs";
+            {
+                char message[128];
+                snprintf(message, sizeof(message), "No bulb found; %lu s, %u WAKE scheduled; press Pair and power-cycle bulbs",
+                         (unsigned long) this->controller_->pairing_elapsed_seconds(),
+                         (unsigned) this->controller_->pairing_wakes_scheduled());
+                state = message;
+            }
             else if (state == "retrying")
                 state = "Retry active; power-cycle selected bulb";
             if (const auto *selected = this->controller_->pairing_selected())

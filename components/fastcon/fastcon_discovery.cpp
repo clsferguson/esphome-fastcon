@@ -510,6 +510,7 @@ namespace esphome
 
         void FastconController::expire_pairing_()
         {
+            this->pairing_elapsed_seconds_ = (millis() - this->pairing_started_) / 1000;
             if (!this->pairing_confirmed_ && this->pairing_target_ >= this->discovery_.count)
                 this->end_pairing_(this->pairing_candidates_.empty() ? "no_eligible_identity" :
                     "Window expired; press Pair and power-cycle bulbs, then select a DID", true);

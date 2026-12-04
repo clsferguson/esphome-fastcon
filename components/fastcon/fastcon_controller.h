@@ -55,6 +55,10 @@ namespace esphome
             const std::string &pairing_state() const { return pairing_state_; }
             uint32_t pairing_elapsed_seconds() const { return pairing_elapsed_seconds_; }
             uint8_t pairing_wakes_scheduled() const { return pairing_wakes_; }
+            uint8_t pairing_attempts() const {
+                const auto *selected = pairing_selected();
+                return selected ? pairing_attempts_[selected - discovery_.bulbs.data()] : 0;
+            }
             bool pairing_active() const { return pairing_active_; }
             size_t pairing_candidate_count() const { return pairing_candidates_.size(); }
             const std::vector<DiscoveredBulb> &pairing_candidates() const { return pairing_candidates_; }
@@ -196,6 +200,10 @@ namespace esphome
             static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
             static constexpr uint8_t PAIRING_MAX_WAKES = 12;
             static constexpr uint8_t PAIRING_MAX_WRITES = 3;
+            ESPPreferenceObject pairing_attempts_preference_;
+            std::array<uint8_t, 16> pairing_attempts_{};
+            std::array<uint8_t, 16> pairing_attempts_durable_{};
+            bool save_pairing_attempts_();
             FastconPairingSensor *pairing_sensor_{nullptr};
             std::string pairing_state_{"idle"};
             std::vector<DiscoveredBulb> pairing_candidates_; // session only; at most 16 distinct DIDs

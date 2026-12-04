@@ -565,8 +565,15 @@ Clear is immediate and local, not a two-step confirmation: the actionable **Pair
 
 The table lists the **base value**; staged factory DID(s) can follow it in the sensor text. A terminal value stays visible after the operation stops — operational idle does not automatically change it to `idle`. This is not a bulb reachability sensor. Some invalid or out-of-sequence calls are rejected without a new sensor value; a stale value is not evidence that your latest call succeeded.
 
+The stage suffix is `stage=seen` for staged identities, `selected=<DID> stage=reserved` for a persisted selection without recorded attempts, `selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` after recorded attempts, and `success` after independent confirmation. Counts record queued attempts, not delivery; a crash between persistence and queueing may leave the count one ahead. For records predating the counter blob, prior attempts unknown before this firmware.
+
 | Value | Meaning | What to do next |
 | --- | --- | --- |
+| `stage=seen <DID>...` | Appended to an active candidate-list base value; identities are staged, not reserved. | Select an index, then press Pair. |
+| `selected=<DID> stage=reserved` | Appended to a pending assignment's base value; no attempt is recorded by this firmware. | Follow the base value: press Pair if selected, or Retry pending after expiry. |
+| `selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` | Appended to a pending assignment's base value after N recorded queue attempts. | Wait for independent confirmation; if inconclusive, Retry pending and power-cycle the selected bulb. |
+| `Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` | The selection remains reserved after an invalid change; attempts do not prove delivery. | Retry the selected target or back up and clear mappings. |
+| `Attempt counter full; clear pairing after backup` | The per-slot counter cannot represent another attempt. | Back up mappings and key before clearing assignments. |
 | `idle` | Initial owner-session state. | Choose your onboarding path. |
 | `Assignments cleared; key retained. Back up; restore with import_mesh` | Clear completed locally; no pairing session started. | Keep a secure backup; press Pair next deliberately or use quiet import to restore mappings. |
 | `searching` | A Pair next session is looking for eligible factory DIDs. | Power-cycle the intended bulb or shared circuit. |

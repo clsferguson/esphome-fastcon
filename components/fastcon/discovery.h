@@ -45,6 +45,16 @@ namespace esphome
             uint8_t key_known{0};
             uint8_t runtime_override{0};
             std::array<DiscoveredBulb, 16> bulbs{};
+
+            // Marker lives outside count: old firmware ignores it, and the legacy
+            // candidate range remains valid. The second tag avoids confusing a
+            // migrated legacy sweep checkpoint with an intentional clear.
+            bool clear_notice() const {
+                return phase == DiscoveryPhase::RETAINED && count == 0 && candidate == 10000 && bulbs[15].claimed == 0x61;
+            }
+            void dismiss_clear_notice() {
+                if (clear_notice()) { candidate = 0; bulbs[15] = {}; }
+            }
         };
     } // namespace fastcon
 } // namespace esphome

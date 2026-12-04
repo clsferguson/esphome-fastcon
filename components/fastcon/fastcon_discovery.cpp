@@ -76,11 +76,14 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
             if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
             {
-                ESP_LOGW(TAG, "Cancel pair-next before replacing the mesh key");
+                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                                      this->identify_active_ ? "Identify active; wait for it to finish" :
+                                      "Import listening; wait for it to finish", true);
                 return false;
             }
 #endif
             const auto previous = this->discovery_;
+            this->discovery_.dismiss_clear_notice();
             this->discovery_.key = key;
             this->discovery_.key_known = 1;
             this->discovery_.runtime_override = 1;
@@ -280,14 +283,38 @@ namespace esphome
         bool FastconController::identify_light(uint8_t light_id, bool confirm_visible)
         {
             this->expire_owner_session_();
-            if (this->tracker_ == nullptr || light_id == 0 || this->pairing_active_ || this->import_listening_ ||
-                this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->discovery_failed_ ||
-                (this->discovery_.phase != DiscoveryPhase::DONE && this->discovery_.phase != DiscoveryPhase::RETAINED))
+            if (this->pairing_active_ || this->import_listening_)
+            {
+                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                                      "Import listening; wait for it to finish", true);
                 return false;
+            }
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+            {
+                this->report_pairing_("radio_unknown", true);
+                return false;
+            }
+            if (this->tracker_ == nullptr || light_id == 0 || this->discovery_failed_ ||
+                (this->discovery_.phase != DiscoveryPhase::DONE && this->discovery_.phase != DiscoveryPhase::RETAINED))
+            {
+                if (this->tracker_ == nullptr)
+                    this->report_pairing_("Identify unavailable; configure discovery", true);
+                else if (this->discovery_failed_)
+                    this->report_pairing_("storage_error", true);
+                else if (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_)
+                    this->report_pairing_("Factory session active; wait for it to finish", true);
+                else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+                    this->report_pairing_("Enumeration active; wait for it to finish", true);
+                return false;
+            }
             if (confirm_visible)
             {
                 if (!this->identify_active_ || this->identify_id_ != light_id)
+                {
+                    if (this->identify_active_)
+                        this->report_pairing_("Identify active; confirm selected light or wait", true);
                     return false;
+                }
                 // Explicit owner attestation, never a send callback or a control echo.
                 for (uint8_t i = 0; i < this->discovery_.count; i++)
                     if (this->discovery_.bulbs[i].light_id == light_id)
@@ -308,8 +335,13 @@ namespace esphome
                     }
                 return false;
             }
-            if (this->identify_active_ || this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+            if (this->identify_active_ || this->adv_state_ != AdvertiseState::IDLE ||
+                this->active_command_pending_ || !this->is_queue_empty())
+            {
+                this->report_pairing_(this->identify_active_ ? "Identify active; wait for it to finish" :
+                                      "Radio busy; wait for it to stop, then retry Identify", true);
                 return false;
+            }
             // The selected address is never inferred or swept. Reserve unknown numbers
             // durably before lighting them, but do not mark them as confirmed.
             uint8_t index = 0;
@@ -323,6 +355,7 @@ namespace esphome
                 index = this->free_bulb_index_();
                 if (index == 255) return false;
                 auto candidate = this->discovery_;
+                candidate.dismiss_clear_notice();
                 if (index == candidate.count) candidate.count++;
                 candidate.bulbs[index] = {};
                 candidate.bulbs[index].light_id = light_id;
@@ -363,6 +396,21 @@ namespace esphome
         // and its reserved number can authorize SET_KEY.
         void FastconController::report_pairing_(const char *state, bool warning)
         {
+            // Once another owner outcome is displayed, do not resurrect an old
+            // completed-clear warning on a later reboot. Keep failed dismissal
+            // visible as a storage error rather than claiming it was durable.
+            if (this->discovery_.clear_notice() &&
+                std::string(state) != "Assignments cleared; key retained. Back up; restore with import_mesh" &&
+                std::string(state) != "Clearing assignments; back up key and mappings; use import_mesh")
+            {
+                auto candidate = this->discovery_;
+                candidate.dismiss_clear_notice();
+                if (!this->save_owner_discovery_(candidate))
+                {
+                    state = "storage_error";
+                    warning = true;
+                }
+            }
             this->pairing_state_ = state;
             if (warning)
             {
@@ -454,6 +502,16 @@ namespace esphome
                                       "Enumeration active; wait for it to finish", true);
                 return false;
             }
+            if (this->discovery_.clear_notice())
+            {
+                auto candidate = this->discovery_;
+                candidate.dismiss_clear_notice();
+                if (!this->save_owner_discovery_(candidate))
+                {
+                    this->report_pairing_("storage_error", true);
+                    return false;
+                }
+            }
             // Retry only the selected saved target. Leaving FACTORY here would
             // re-enable its expired deadline and legacy multi-target provisioning.
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
@@ -508,6 +566,12 @@ namespace esphome
                 }
                 return;
             }
+            if (this->import_listening_ || this->identify_active_)
+            {
+                this->report_pairing_(this->import_listening_ ? "Import listening; wait for it to finish" :
+                                      "Identify active; wait for it to finish", true);
+                return;
+            }
             if (this->tracker_ == nullptr ||
                 (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
@@ -539,6 +603,25 @@ namespace esphome
                 this->report_pairing_("Pairing active; press Pair to cancel or confirm", true);
                 return;
             }
+            if (this->import_listening_ || this->identify_active_)
+            {
+                this->report_pairing_(this->import_listening_ ? "Import listening; wait for it to finish" :
+                                      "Identify active; wait for it to finish", true);
+                return;
+            }
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+            {
+                this->report_pairing_("radio_unknown", true);
+                return;
+            }
+            if ((this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
+                this->discovery_.phase == DiscoveryPhase::ENUMERATE)
+            {
+                this->report_pairing_(this->discovery_.phase == DiscoveryPhase::FACTORY ?
+                                      "Factory session active; wait for it to finish" :
+                                      "Enumeration active; wait for it to finish", true);
+                return;
+            }
             uint8_t index = 255;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 if (this->discovery_.bulbs[i].pending())
@@ -546,11 +629,6 @@ namespace esphome
                     index = i; // stable slot order; one pending target per explicit retry
                     break;
                 }
-            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
-            {
-                this->report_pairing_("radio_unknown", true);
-                return;
-            }
             if (index == 255)
             {
                 this->report_pairing_("no_pending", true);
@@ -688,6 +766,8 @@ namespace esphome
                 if (this->discovery_.bulbs[i].pending())
                     this->report_pairing_("pending_retry", true);
             this->mesh_key_ = this->discovery_.key;
+            if (this->discovery_.clear_notice())
+                this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 this->restored_pending_[i] = this->discovery_.bulbs[i].pending();
             this->bind_slots_();
@@ -716,7 +796,8 @@ namespace esphome
             this->discovery_.phase = DiscoveryPhase::RETAINED;
             this->discovery_.bulbs = {};
             this->discovery_.count = 0;
-            this->discovery_.candidate = 0;
+            this->discovery_.candidate = 10000;
+            this->discovery_.bulbs[15].claimed = 0x61; // inactive clear notice, outside count
             this->enumeration_seen_ = {};
             this->enumeration_macs_ = {};
             this->factory_seen_ = {};

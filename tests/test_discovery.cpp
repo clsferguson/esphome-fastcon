@@ -2292,7 +2292,7 @@ static void test_clear_pairing_keeps_runtime_override_key()
 
     // Clear keeps the configured key but does not re-enumerate.
     clear_button.press();
-    assert(controller.discovery_.count == 0 && controller.discovery_.candidate == 0);
+    assert(controller.discovery_.count == 0 && controller.discovery_.clear_notice());
     assert(controller.discovery_.key == configured);
     assert(controller.discovery_.key_known == 1 && controller.discovery_.runtime_override == 1);
     assert(controller.discovery_.phase == DiscoveryPhase::RETAINED);
@@ -3543,8 +3543,83 @@ static void test_owner_save_rollback(bool listen)
     }
 }
 
+static void review_apply_pair()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    pair_next(c); assert(!c.apply_mesh_key("31323334"));
+    assert(s.state == "Pairing active; press Pair to cancel or confirm");
+}
+static void review_apply_identify()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    assert(c.identify_light(1,false)); assert(!c.apply_mesh_key("31323334"));
+    assert(s.state == "Identify active; wait for it to finish");
+    assert(!c.identify_light(2,true));
+    assert(s.state == "Identify active; confirm selected light or wait");
+}
+static void review_apply_import()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    assert(c.import_mesh("31323334",{0},true)); assert(!c.apply_mesh_key("31323334"));
+    assert(s.state == "Import listening; wait for it to finish");
+}
+static void review_identify_busy(bool radio)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    if (radio) c.adv_state_=TestController::AdvertiseState::ADVERTISING; else pair_next(c);
+    assert(!c.identify_light(1,false));
+    assert(s.state == (radio ? "Radio busy; wait for it to stop, then retry Identify" :
+                              "Pairing active; press Pair to cancel or confirm"));
+}
+static void review_pending_import()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+    assert(c.import_mesh("31323334",{0},true));
+    c.discovery_.bulbs[0].light_id=1; // pending record coexists with LISTEN
+    pair_next(c);
+    assert(s.state == "Import listening; wait for it to finish");
+}
+static void review_clear_persist(bool unknown)
+{
+    pair_mesh(unknown ? 0 : 1); TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    FastconPairingSensor s; FastconKeySensor k; s.set_controller(&c); k.set_controller(&c);
+    c.set_pairing_sensor(&s); c.set_key_sensor(&k); pair_boot(c,t);
+    c.clear_pairing(); k.refresh();
+    assert(s.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
+    assert(k.state == "31323334");
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
+    FastconPairingSensor rs; FastconKeySensor rk; rs.set_controller(&reboot); rk.set_controller(&reboot);
+    reboot.set_pairing_sensor(&rs); reboot.set_key_sensor(&rk); pair_boot(reboot,rt); rk.refresh();
+    assert(rs.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
+    assert(rk.state == "31323334");
+    retry_pair(reboot); assert(rs.state == "no_pending");
+    TestController again; esp32_ble_tracker::ESP32BLETracker at;
+    FastconPairingSensor as; as.set_controller(&again); again.set_pairing_sensor(&as); pair_boot(again,at);
+    assert(as.state == "idle"); // dismissed warning must not reappear after another owner action
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1) {
+        const std::string s(argv[1]);
+        if (s == "review-apply-pair") { review_apply_pair(); return 0; }
+        if (s == "review-apply-identify") { review_apply_identify(); return 0; }
+        if (s == "review-apply-import") { review_apply_import(); return 0; }
+        if (s == "review-identify-pair") { review_identify_busy(false); return 0; }
+        if (s == "review-identify-radio") { review_identify_busy(true); return 0; }
+        if (s == "review-pending-import") { review_pending_import(); return 0; }
+        if (s == "review-clear-persist") { review_clear_persist(false); return 0; }
+        if (s == "review-clear-unknown") { review_clear_persist(true); return 0; }
+    } else {
+        review_apply_pair(); review_apply_identify(); review_apply_import();
+        review_identify_busy(false); review_identify_busy(true); review_pending_import();
+        review_clear_persist(false); review_clear_persist(true);
+    }
     if (argc == 1) {
         test_import_sparse_pair(false); test_import_sparse_pair(true);
         test_owner_save_rollback(false); test_owner_save_rollback(true);

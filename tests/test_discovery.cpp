@@ -24,6 +24,9 @@ public:
     using FastconController::discovery_io_started_;
     using FastconController::DiscoveryIO;
     using FastconController::send_discovery_round_;
+    using FastconController::send_pairing_round_;
+    using FastconController::pairing_round_;
+    using FastconController::pairing_attempts_;
     using FastconController::finish_discovery_;
     using FastconController::discovery_exit_on_state_;
     using FastconController::finish_discovery_round_;
@@ -2888,7 +2891,7 @@ static void test_review_single_unselected()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     assert(pair_writes() == 0 && c.discovery_.count == 0);
-    assert(s.state == "Select a listed DID, then press Pair 060504030204");
+    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204");
     select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     assert(pair_writes() > 0);
     for (const auto &ad : test_advertisements) {
@@ -2906,7 +2909,7 @@ static void test_review_stale_index()
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == 0);
     assert(invalid_state == "Invalid index; select then Pair");
-    assert(s.state == "Select a listed DID, then press Pair 060504030204 060504030205");
+    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204 060504030205");
     select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
     assert(pair_writes() > 0);
     for (const auto &ad : test_advertisements) {
@@ -2925,7 +2928,7 @@ static void test_review_stale_index_confirmed()
     const auto saved=c.discovery_;
     select_pair_candidate(c,17);
     assert(std::memcmp(&saved,&c.discovery_,sizeof(saved)) == 0);
-    assert(s.state == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=060504030204");
+    assert(s.state == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=060504030204 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
     pair_tick(c,t,10000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == writes);
     retry_pair(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
@@ -2979,6 +2982,102 @@ static void test_review_stale_index_reboot()
     pair_next(reboot); pair_tick(reboot,rt,2000,{pair_identity(5)});
     select_pair_candidate(reboot,1); pair_next(reboot); pair_tick(reboot,rt,4000,{pair_identity(5)});
     assert(pair_writes() > 0);
+}
+static void test_issue64_recovery_stages()
+{
+    for (bool cancel : {false, true}) {
+        pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+        FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+        pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+        select_pair_candidate(c,1); pair_next(c);
+        c.pairing_round_=2; c.clear_queue(); c.send_pairing_round_();
+        assert(c.pairing_attempts() == 1);
+        if (cancel) {
+            pair_next(c);
+            assert(s.state == "cancelled_pending selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+        } else {
+            test_now += 35000; c.loop(); t.tick(c);
+            assert(s.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+        }
+        const auto saved=c.discovery_;
+        TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
+        FastconPairingSensor rs; rs.set_controller(&reboot); reboot.set_pairing_sensor(&rs); pair_boot(reboot,rt);
+        assert(std::memcmp(&saved,&reboot.discovery_,sizeof(saved)) == 0);
+        assert(rs.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+    }
+}
+static void test_issue64_adoption_blob_failure()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    select_pair_candidate(c,1); pair_next(c);
+    c.pairing_round_ = 2; c.clear_queue(); c.send_pairing_round_();
+    assert(c.pairing_attempts() == 1);
+    test_fail_save_key = 1 ^ 0x4154544dU;
+    c.confirm_bulb_(0);
+    test_fail_save_key = 0;
+    assert(c.discovery_.bulbs[0].claimed == 1);
+    DiscoveryRecord record{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&record));
+    assert(record.bulbs[0].claimed == 1);
+    std::array<uint8_t,16> blob{};
+    assert((global_preferences->make_preference<std::array<uint8_t,16>>(1 ^ 0x4154544dU,true).load(&blob)));
+    assert(blob[0] == 1 && c.pairing_attempts_[0] == blob[0]);
+    assert(c.pairing_attempts() == 0); // claimed records never expose a pending stage
+}
+static void test_issue64_counter_persists()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    select_pair_candidate(c,1);
+    const DiscoveryRecord reserved = c.discovery_;
+    pair_next(c);
+    c.pairing_round_ = 2;
+    c.clear_queue();
+    c.send_pairing_round_();
+    assert(c.queue_.size() == 1);
+    assert(std::memcmp(&reserved, &c.discovery_, sizeof(reserved)) == 0);
+    assert(sensor.state == "pairing selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
+    FastconPairingSensor restored; restored.set_controller(&reboot); reboot.set_pairing_sensor(&restored);
+    pair_boot(reboot,rt);
+    assert(std::memcmp(&reserved, &reboot.discovery_, sizeof(reserved)) == 0);
+    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+    reboot.clear_pairing();
+    std::array<uint8_t,16> cleared{};
+    assert((global_preferences->make_preference<std::array<uint8_t,16>>(1 ^ 0x4154544dU,true).load(&cleared)));
+    assert((cleared == std::array<uint8_t,16>{}));
+    TestController after_clear; esp32_ble_tracker::ESP32BLETracker ct; pair_boot(after_clear,ct);
+    assert((after_clear.pairing_attempts_ == std::array<uint8_t,16>{}));
+}
+static void test_issue64_high_light_id()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    std::vector<FastconLight> explicit_lights;
+    explicit_lights.reserve(16);
+    for (uint8_t id = 1; id <= 16; ++id) explicit_lights.emplace_back(id);
+    for (auto &light : explicit_lights) c.register_light(&light);
+    pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    select_pair_candidate(c,1);
+    assert(c.discovery_.count == 1 && c.discovery_.bulbs[0].light_id == 17);
+}
+static void test_issue64_reserved_stage()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    select_pair_candidate(c,1);
+    DiscoveryRecord saved{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
+    assert(saved.count == 1 && saved.bulbs[0].did[0] == 4 && saved.bulbs[0].light_id == 1);
+    assert(pair_writes() == 0);
+    assert(sensor.state == "Selected; press Pair selected=060504030204 stage=reserved");
 }
 static void test_issue62_four_shared_candidates()
 {
@@ -3106,7 +3205,7 @@ static void test_issue62_expiry_after_selection()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
     assert(c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 5);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved");
 }
 static void test_issue62_reboot_after_lost_confirmation()
 {
@@ -3119,7 +3218,7 @@ static void test_issue62_reboot_after_lost_confirmation()
     FastconPairingSensor sensor; sensor.set_controller(&reboot); reboot.set_pairing_sensor(&sensor);
     const auto count=test_advertisements.size(); pair_boot(reboot,rt); pair_tick(reboot,rt,1000);
     assert(test_advertisements.size() == count);
-    assert(sensor.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(sensor.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
 }
 static void test_issue62_stale_selection()
 {
@@ -3129,7 +3228,7 @@ static void test_issue62_stale_selection()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,1); pair_tick(c,t,35000);
     retry_pair(c); pair_tick(c,t,3000,{pair_identity(5)});
-    assert(sensor.state == "stale selection; power-cycle the selected bulb selected=060504030204");
+    assert(sensor.state == "stale selection; power-cycle the selected bulb selected=060504030204 stage=reserved");
 }
 static void test_issue62_selection_survives_restart()
 {
@@ -3138,9 +3237,9 @@ static void test_issue62_selection_survives_restart()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved");
     const auto writes=pair_writes(); retry_pair(c);
-    assert(sensor.state == "Retry active; power-cycle selected bulb selected=060504030205");
+    assert(sensor.state == "Retry active; power-cycle selected bulb selected=060504030205 stage=reserved");
     pair_tick(c,t,5000,{pair_identity(5)});
     assert(pair_writes() > writes && "retry must retain the previously selected DID");
     for (const auto &ad : test_advertisements) {
@@ -3150,10 +3249,10 @@ static void test_issue62_selection_survives_restart()
     TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
     FastconPairingSensor restored; restored.set_controller(&reboot); reboot.set_pairing_sensor(&restored);
     pair_boot(reboot,rt);
-    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
     retry_pair(reboot); pair_tick(reboot,rt,35000,{pair_identity(4)});
     assert(pair_state(reboot) == "timeout_pending");
-    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205");
+    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
     assert(reboot.discovery_.bulbs[0].did[0] == 5);
 }
 
@@ -3546,6 +3645,33 @@ static std::vector<uint8_t> independent_status(const std::array<uint8_t, 4> &key
 {
     return encode_discovery_command(3, 7, {0x34, id, state}, key, key[3]);
 }
+static void test_issue64_progression_evidence()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4), pair_identity(4)});
+    assert(c.pairing_candidate_count() == 1 && c.discovery_.count == 0);
+    assert(sensor.state == "Select index; then press Pair stage=seen 060504030204");
+    select_pair_candidate(c,1);
+    assert(sensor.state == "Selected; press Pair selected=060504030204 stage=reserved");
+    const auto record = c.discovery_;
+    pair_next(c);
+    for (unsigned count=1; count<=3; count++) {
+        c.pairing_round_ = 2; c.clear_queue(); c.send_pairing_round_();
+        assert(c.queue_.size() == 1 && c.pairing_attempts() == count);
+        assert(std::memcmp(&record, &c.discovery_, sizeof(record)) == 0);
+        assert(sensor.state == "pairing selected=060504030204 stage=write attempted; SET_KEY recorded " + std::to_string(count) + " time(s) with this firmware");
+    }
+    c.discovery_io_=TestController::DiscoveryIO::SCAN;
+    const auto relay = c.single_control(1,{0xff});
+    receive(c,relay,0x112233445566);
+    receive(c,pair_identity(4),0x112233445566);
+    assert(!c.discovery_.bulbs[0].claimed && c.pairing_attempts() == 3);
+    assert(sensor.state == "pairing selected=060504030204 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
+    receive(c,independent_status(c.mesh_key_,1,0xff),0x112233445566);
+    assert(c.discovery_.bulbs[0].claimed && sensor.state == "success");
+    assert(c.pairing_attempts_[0] == 0);
+}
 static void test_relay_exclusion(unsigned mode)
 {
     const auto saved = pair_mesh(0, true);
@@ -3711,9 +3837,34 @@ static void test_quiet_import_listen(bool status)
     const auto scans=t.starts; pair_tick(c,t,60000);
     assert(test_advertisements.empty()); if(!status) assert(t.starts==scans);
 }
+static void test_issue64_identify_relay()
+{
+    for (bool status : {false, true}) {
+        pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+        FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
+        pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+        select_pair_candidate(c,1); pair_next(c);
+        c.pairing_round_=2; c.clear_queue(); c.send_pairing_round_();
+        assert(c.pairing_attempts_[0]==1);
+        pair_next(c); c.clear_queue(); pair_tick(c,t,2000);
+        assert(identify(c,1));
+        assert(s.state == "identify_will_light_selected_address");
+        const auto relay=c.queue_.front().data;
+        pair_tick(c,t,1500,{relay});
+        assert(!c.discovery_.bulbs[0].claimed && c.pairing_attempts_[0]==1);
+        assert(s.state == "identify_will_light_selected_address");
+        assert(!identify(c,2,true));
+        if (status) pair_tick(c,t,1500,{independent_status(c.mesh_key_,1,0xff)});
+        else assert(identify(c,1,true));
+        assert(c.discovery_.bulbs[0].claimed==(status ? 1 : 2));
+        assert(s.state==(status ? "identify_verified" : "identify_manual"));
+        assert(c.pairing_attempts_[0]==0);
+    }
+}
 static void test_identify_confirmation(bool status)
 {
     pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     assert(!identify(c,1,true)); // cannot confirm without an explicit identify session
     assert(!identify(c,0));
     assert(identify(c,1));
@@ -3722,6 +3873,7 @@ static void test_identify_confirmation(bool status)
     const auto echo=c.queue_.front().data;
     pair_tick(c,t,1500,{echo});
     assert(test_advertisements.size()==1 && !c.discovery_.bulbs[0].claimed);
+    assert(sensor.state == "identify_will_light_selected_address");
     const auto body=pair_body(test_advertisements.front());
     assert(((body[0]>>4)&7)==5 && body[4]==0x22 && body[5]==1 && body[6]==0xff);
     assert(!identify(c,2,true)); // different address cannot confirm selected address
@@ -3983,6 +4135,13 @@ int main(int argc, char **argv)
         test_review_invalidate_save_failure();
         test_review_invalid_confirmed();
         test_review_stale_index_confirmed();
+        test_issue64_identify_relay();
+        test_issue64_recovery_stages();
+        test_issue64_progression_evidence();
+        test_issue64_adoption_blob_failure();
+        test_issue64_counter_persists();
+        test_issue64_high_light_id();
+        test_issue64_reserved_stage();
         test_issue62_four_shared_candidates();
         test_issue62_timeout_without_selection();
         test_issue62_overflow_candidates();
@@ -4037,6 +4196,13 @@ int main(int argc, char **argv)
         if (which == "review-invalidate-save-failure") { test_review_invalidate_save_failure(); return 0; }
         if (which == "review-invalid-confirmed") { test_review_invalid_confirmed(); return 0; }
         if (which == "review-stale-index-confirmed") { test_review_stale_index_confirmed(); return 0; }
+        if (which == "issue64-identify-relay") { test_issue64_identify_relay(); return 0; }
+        if (which == "issue64-recovery-stages") { test_issue64_recovery_stages(); return 0; }
+        if (which == "issue64-progression-evidence") { test_issue64_progression_evidence(); return 0; }
+        if (which == "issue64-adoption-blob-failure") { test_issue64_adoption_blob_failure(); return 0; }
+        if (which == "issue64-counter-persists") { test_issue64_counter_persists(); return 0; }
+        if (which == "issue64-high-light-id") { test_issue64_high_light_id(); return 0; }
+        if (which == "issue64-reserved-stage") { test_issue64_reserved_stage(); return 0; }
         if (which == "issue62-four-candidates") { test_issue62_four_shared_candidates(); return 0; }
         if (which == "issue62-timeout-unselected") { test_issue62_timeout_without_selection(); return 0; }
         if (which == "issue62-overflow-candidates") { test_issue62_overflow_candidates(); return 0; }

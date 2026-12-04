@@ -16,6 +16,12 @@ namespace esphome
         void FastconController::setup_preferences_()
         {
             this->preference_ = global_preferences->make_preference<DiscoveryRecord>(this->preference_key_, true);
+#ifdef USE_FASTCON_DISCOVERY
+            // Separate 16-byte per-slot attempt blob; never alter the v1 record layout.
+            this->pairing_attempts_preference_ = global_preferences->make_preference<std::array<uint8_t, 16>>(this->preference_key_ ^ 0x4154544dU, true);
+            this->pairing_attempts_preference_.load(&this->pairing_attempts_);
+            this->pairing_attempts_durable_ = this->pairing_attempts_;
+#endif
             DiscoveryRecord saved{};
             if (this->preference_.load(&saved) && saved.version == 1 && saved.count <= 16 &&
                 saved.candidate <= 10000 && saved.phase <= DiscoveryPhase::RETAINED)
@@ -327,6 +333,15 @@ namespace esphome
                             this->report_pairing_("storage_error", true);
                             return false;
                         }
+                        if (this->pairing_attempts_[i] != 0)
+                        {
+                            this->pairing_attempts_[i] = 0;
+                            if (!this->save_pairing_attempts_())
+                            {
+                                this->report_pairing_("storage_error", true);
+                                return false;
+                            }
+                        }
                         this->bind_slots_();
                         this->identify_active_ = false;
                         this->reset_owner_io_();
@@ -394,6 +409,19 @@ namespace esphome
         // Pair-next sessions deliberately reuse the factory codec and radio rounds,
         // never the legacy MAC-based repair heuristic. Only an owner-confirmed DID
         // and its reserved number can authorize SET_KEY.
+        bool FastconController::save_pairing_attempts_()
+        {
+            if (this->pairing_attempts_preference_.save(&this->pairing_attempts_) && global_preferences->sync())
+            {
+                this->pairing_attempts_durable_ = this->pairing_attempts_;
+                return true;
+            }
+            this->pairing_attempts_ = this->pairing_attempts_durable_;
+            this->pairing_attempts_preference_.save(&this->pairing_attempts_);
+            global_preferences->sync();
+            return false;
+        }
+
         void FastconController::report_pairing_(const char *state, bool warning)
         {
             // Once another owner outcome is displayed, do not resurrect an old
@@ -472,6 +500,19 @@ namespace esphome
             // The selected target uses an ordinary v1 pending entry (claimed=0);
             // no new byte or provenance value is used. The clear-notice marker is
             // dismissed before the session starts; its marker is not reused here.
+            // Reset stale sidecar state before a slot is assigned to a different DID.
+            if (this->discovery_.bulbs[slot].did != this->pairing_candidates_[index - 1].did && this->pairing_attempts_[slot] != 0)
+            {
+                const uint8_t previous = this->pairing_attempts_[slot];
+                this->pairing_attempts_[slot] = 0;
+                if (!this->save_pairing_attempts_())
+                {
+                    this->pairing_attempts_[slot] = previous;
+                    this->pairing_selection_save_failed_ = true;
+                    this->report_pairing_("storage_error", true);
+                    return;
+                }
+            }
             auto candidate = this->discovery_;
             if (slot == candidate.count) candidate.count++;
             candidate.bulbs[slot] = this->pairing_candidates_[index - 1];
@@ -768,7 +809,19 @@ namespace esphome
                 inner.push_back(bulb.light_id);
                 inner.push_back(1);
                 inner.insert(inner.end(), this->mesh_key_.begin(), this->mesh_key_.end());
+                if (this->pairing_attempts_[this->pairing_target_] == 255)
+                {
+                    this->end_pairing_("Attempt counter full; clear pairing after backup", true);
+                    return;
+                }
+                this->pairing_attempts_[this->pairing_target_]++;
+                if (!this->save_pairing_attempts_())
+                {
+                    this->end_pairing_("storage_error", true);
+                    return;
+                }
                 this->pairing_writes_++;
+                if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
                 this->discovery_adv_duration_ = std::max<uint16_t>(300, this->adv_duration_);
                 this->queue_discovery_(DISCOVERY_QUEUE_KEY,
                     encode_discovery_command(2, this->discovery_sequence_, inner, DEFAULT_ENCRYPT_KEY, DEFAULT_ENCRYPT_KEY[3]));
@@ -893,7 +946,13 @@ namespace esphome
                 this->report_pairing_("storage_error", true);
             }
             else
-                this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
+            {
+                this->pairing_attempts_ = {};
+                if (!this->save_pairing_attempts_())
+                    this->report_pairing_("storage_error", true);
+                else
+                    this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
+            }
         }
 
         void FastconController::bind_slots_()
@@ -972,6 +1031,15 @@ namespace esphome
                 global_preferences->sync();
                 this->discovery_failed_ = true;
                 return;
+            }
+            if (this->pairing_attempts_[index] != 0)
+            {
+                this->pairing_attempts_[index] = 0;
+                if (!this->save_pairing_attempts_())
+                {
+                    this->discovery_failed_ = true;
+                    return;
+                }
             }
             if (confirmation == 1) this->mesh_key_confirmed_ = true;
             ESP_LOGI(TAG, "Discovered light_id=%u mesh_key=%02X%02X%02X%02X", bulb.light_id,

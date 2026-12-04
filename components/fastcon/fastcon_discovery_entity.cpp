@@ -63,13 +63,26 @@ namespace esphome
             }
             else if (state == "retrying")
                 state = "Retry active; power-cycle selected bulb";
-            if (const auto *selected = this->controller_->pairing_selected())
+            const auto *selected = state.rfind("identify_", 0) == 0 || state.rfind("Identify ", 0) == 0 ?
+                nullptr : this->controller_->pairing_selected();
+            if (selected)
             {
                 char did[32];
                 snprintf(did, sizeof(did), " selected=%02x%02x%02x%02x%02x%02x", selected->did[5], selected->did[4],
                          selected->did[3], selected->did[2], selected->did[1], selected->did[0]);
                 state += did;
+                if (this->controller_->pairing_attempts())
+                {
+                    char attempts[100];
+                    snprintf(attempts, sizeof(attempts), " stage=write attempted; SET_KEY recorded %u time(s) with this firmware",
+                             (unsigned) this->controller_->pairing_attempts());
+                    state += attempts;
+                }
+                else state += " stage=reserved";
             }
+            if (this->controller_->pairing_active() && this->controller_->pairing_selected() == nullptr &&
+                !this->controller_->pairing_candidates().empty())
+                state += " stage=seen";
             if (this->controller_->pairing_active() && this->controller_->pairing_selected() == nullptr)
             for (const auto &candidate : this->controller_->pairing_candidates())
             {

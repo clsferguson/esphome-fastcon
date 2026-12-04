@@ -21,6 +21,7 @@ namespace esphome
                 saved.candidate <= 10000 && saved.phase <= DiscoveryPhase::RETAINED)
             {
                 this->discovery_ = saved;
+                this->discovery_loaded_ = true;
                 if (saved.runtime_override && saved.configured_key == this->configured_key_)
                     this->mesh_key_ = saved.key;
             }
@@ -196,7 +197,16 @@ namespace esphome
                 (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
-                this->report_pairing_("import_busy", true);
+                const char *reason = this->tracker_ == nullptr ? "Import unavailable; configure discovery" :
+                    this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                    this->identify_active_ ? "Identify active; wait for it to finish" :
+                    this->import_listening_ ? "Import listening; wait for it to finish" :
+                    this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_ ?
+                        "Factory session active; wait for it to finish" :
+                    this->discovery_.phase == DiscoveryPhase::ENUMERATE ?
+                        "Enumeration active; wait for it to finish" :
+                    "Radio busy; wait for it to stop, then retry import";
+                this->report_pairing_(reason, true);
                 return false;
             }
             if (light_ids.size() > this->max_lights_)
@@ -428,7 +438,8 @@ namespace esphome
             }
             if (this->import_listening_ || this->identify_active_)
             {
-                this->report_pairing_("busy", true);
+                this->report_pairing_(this->import_listening_ ? "Import listening; wait for it to finish" :
+                                      "Identify active; wait for it to finish", true);
                 return false;
             }
             // Clear Pairing and known-key enumeration are separate owner operations.
@@ -437,7 +448,10 @@ namespace esphome
                 (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
-                this->report_pairing_("busy", true);
+                this->report_pairing_(this->tracker_ == nullptr ? "Pairing unavailable; configure discovery" :
+                                      this->discovery_.phase == DiscoveryPhase::FACTORY ?
+                                      "Factory session active; wait for it to finish" :
+                                      "Enumeration active; wait for it to finish", true);
                 return false;
             }
             // Retry only the selected saved target. Leaving FACTORY here would
@@ -494,10 +508,14 @@ namespace esphome
                 }
                 return;
             }
-            if (this->tracker_ == nullptr || this->discovery_.phase == DiscoveryPhase::FACTORY ||
+            if (this->tracker_ == nullptr ||
+                (this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
-                this->report_pairing_("busy", true);
+                this->report_pairing_(this->tracker_ == nullptr ? "Pairing unavailable; configure discovery" :
+                                      this->discovery_.phase == DiscoveryPhase::FACTORY ?
+                                      "Factory session active; wait for it to finish" :
+                                      "Enumeration active; wait for it to finish", true);
                 return;
             }
             for (uint8_t i = 0; i < this->discovery_.count; i++)
@@ -518,7 +536,7 @@ namespace esphome
         {
             if (this->pairing_active_)
             {
-                this->report_pairing_("busy", true);
+                this->report_pairing_("Pairing active; press Pair to cancel or confirm", true);
                 return;
             }
             uint8_t index = 255;
@@ -634,7 +652,7 @@ namespace esphome
             this->tracker_->set_scan_continuous(false);
             this->tracker_->set_scan_duration(1); // seconds; also stopped after each short burst
             this->tracker_->set_scan_active(false);
-            if (this->discovery_.phase == DiscoveryPhase::FACTORY && this->discovery_.count == 0)
+            if (!this->discovery_loaded_ && this->discovery_.phase == DiscoveryPhase::FACTORY && this->discovery_.count == 0)
             {
                 const uint32_t random = random_uint32();
                 for (size_t i = 0; i < 4; i++)
@@ -643,7 +661,8 @@ namespace esphome
                 if (!this->save_discovery_())
                     this->discovery_failed_ = true;
             }
-            if (this->discovery_.phase == DiscoveryPhase::RECOVERY)
+            if (this->discovery_.phase == DiscoveryPhase::RECOVERY ||
+                this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
                 // Keep the v1 record layout and every key/identity/slot, but never
                 // resume an old on-air candidate sweep after OTA (even on save failure).
@@ -677,40 +696,24 @@ namespace esphome
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
                 ESP_LOGI(TAG, "Factory scan: power-cycle unclaimed bulbs now (%us)", (unsigned) (this->scan_timeout_ms_ / 1000));
             if (this->discovery_.phase == DiscoveryPhase::FAILED)
-                this->finish_discovery_();
+                this->discovery_stopped_ = true; // Boot must not invoke discovery-exit ON behavior.
             if (this->pairing_sensor_ != nullptr)
                 this->pairing_sensor_->refresh();
         }
 
-        // Empties the pairing state (memory and preference) and re-enters discovery:
-        // keep a configured runtime-override key and re-enumerate under it, otherwise
-        // re-seed a fresh factory key and open a new factory window. Slot bindings are
-        // cleared. The bulbs' own NVRAM is untouched, so a bulb that keeps a non-factory
-        // key re-pairs only via a power-cycle in the factory window or a known-key import.
+        // Forget assignments locally without changing the shared key or starting radio work.
+        // In-flight advertisements still require their normal stop handshake.
         void FastconController::clear_pairing()
         {
+            this->report_pairing_("Clearing assignments; back up key and mappings; use import_mesh", true);
             this->import_listening_ = false;
             this->identify_active_ = false;
             // The deliberate destructive reset is NOT a pair-next session.
             if (this->pairing_active_)
                 this->end_pairing_("cancelled_pending", true);
             this->pairing_candidates_.clear();
-            this->report_pairing_("idle", false);
-            if (this->discovery_.runtime_override != 0)
-            {
-                // The key comes from configuration, not discovery: keep it.
-                this->discovery_.phase = DiscoveryPhase::ENUMERATE;
-            }
-            else
-            {
-                const uint32_t random = random_uint32();
-                for (size_t i = 0; i < 4; i++)
-                    this->discovery_.key[i] = (random >> (8 * i)) & 0xff;
-                this->discovery_.configured_key = this->configured_key_;
-                this->discovery_.key_known = 0;
-                this->discovery_.runtime_override = 0;
-                this->discovery_.phase = DiscoveryPhase::FACTORY;
-            }
+            // Retain the key, its provenance, and configured-key association.
+            this->discovery_.phase = DiscoveryPhase::RETAINED;
             this->discovery_.bulbs = {};
             this->discovery_.count = 0;
             this->discovery_.candidate = 0;
@@ -722,7 +725,7 @@ namespace esphome
             this->repair_seen_ = {};
             this->repair_attempts_ = {};
             this->slot_conflict_warned_ = {};
-            this->clear_queue();
+            this->clear_queue_for_key_change_();
             this->mesh_key_ = this->discovery_.key;
             this->discovery_stopped_ = false;
             this->discovery_failed_ = false;
@@ -736,18 +739,14 @@ namespace esphome
             this->discovery_io_started_ = millis();
             this->discovery_retry_started_ = millis();
             this->bind_slots_();
-            if (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING)
-                this->restart_discovery_ = true;
-            else
-                this->discovery_io_ = DiscoveryIO::SEND;
+            this->reset_owner_io_();
             if (!this->save_discovery_())
+            {
                 this->discovery_failed_ = true;
-            if (this->discovery_failed_)
-                ESP_LOGW(TAG, "Pairing state cleared in memory; the durable record was not updated");
+                this->report_pairing_("storage_error", true);
+            }
             else
-                ESP_LOGI(TAG, "Pairing state cleared; %s",
-                         this->discovery_.phase == DiscoveryPhase::FACTORY ?
-                         "re-entering the factory window" : "re-enumerating under the configured mesh key");
+                this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
         }
 
         void FastconController::bind_slots_()
@@ -1100,7 +1099,7 @@ namespace esphome
                 {
                     ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed under the applied key; no automatic key recovery. "
                                   "Verify or reapply the 8-hex key (fastcon.set_mesh_key or mesh_key in configuration). "
-                                  "Clear Pairing keeps this key and only re-enumerates under it. "
+                                  "Clear Pairing keeps this key and forgets mappings without enumeration. "
                                   "See README 'Finding Your Mesh Key' (ADB fallback): "
                                   "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
                                   "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");
@@ -1108,7 +1107,7 @@ namespace esphome
                 else
                 {
                     ESP_LOGW(TAG, "Discovery idle: no bulbs confirmed; no automatic key recovery. "
-                                  "For a fresh factory window use Clear Pairing, then power-cycle intended bulbs. "
+                                  "For a new session use Pair next bulb, then power-cycle the intended bulb. "
                                   "See README 'Finding Your Mesh Key' (ADB fallback): "
                                   "run adb logcat, toggle a bulb in brMesh, find jyq_helper payload/key; "
                                   "apply the 8-hex key with fastcon.set_mesh_key or reflash with mesh_key");

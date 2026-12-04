@@ -173,6 +173,7 @@ namespace esphome
 #endif
             uint32_t preference_key_{0};
             ESPPreferenceObject preference_;
+            bool discovery_loaded_{false};
             DiscoveryRecord discovery_{};
             void setup_preferences_();
             bool save_discovery_();

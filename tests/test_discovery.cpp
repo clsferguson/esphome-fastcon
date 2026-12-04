@@ -35,6 +35,7 @@ public:
     using FastconController::repair_seen_;
     using FastconController::repair_attempts_;
     using FastconController::discovery_stopped_;
+    using FastconController::discovery_started_;
     using FastconController::tracker_;
     using FastconController::adv_state_;
     using FastconController::AdvertiseState;
@@ -127,6 +128,16 @@ static void round(TestController &controller, esp32_ble_tracker::ESP32BLETracker
     assert(false && "nonblocking scan round did not finish");
 }
 
+static void legacy_factory_fixture(TestController &controller)
+{
+    // Exercise legacy rounds explicitly; Clear is no longer their entry point.
+    controller.discovery_.phase = DiscoveryPhase::FACTORY;
+    controller.discovery_stopped_ = false;
+    controller.discovery_started_ = test_now;
+    controller.discovery_io_ = TestController::DiscoveryIO::SEND;
+    assert(controller.save_discovery_());
+}
+
 static void prepare(TestController &controller, esp32_ble_tracker::ESP32BLETracker &tracker, uint8_t max = 4,
                     uint32_t timeout = 30)
 {
@@ -138,7 +149,7 @@ static void prepare(TestController &controller, esp32_ble_tracker::ESP32BLETrack
     controller.set_discovery(&tracker, max, timeout);
     controller.setup();
     if (!stored)
-        controller.clear_pairing();
+        legacy_factory_fixture(controller);
     else if (fixture.phase == DiscoveryPhase::FACTORY)
     {
         // Inject the legacy reset phase, not a claim that reboot authorizes it.
@@ -1944,6 +1955,7 @@ static void test_saved_full_slots_survive_enumeration()
     controller.register_light(&first); controller.register_light(&second);
     prepare(controller, tracker, 2);
     assert(first.get_light_id() == 2 && second.get_light_id() == 5);
+    controller.discovery_.phase = DiscoveryPhase::ENUMERATE; // explicit legacy round fixture, not boot behavior
     controller.discovery_io_ = TestController::DiscoveryIO::SCAN;
     for (uint8_t id : {4, 3, 1, 2, 5}) receive(controller, heartbeat(controller.mesh_key_, id));
     controller.finish_discovery_round_();
@@ -1973,6 +1985,7 @@ static void test_saved_slots_survive_enumeration()
     controller.register_light(&first); controller.register_light(&second); controller.register_light(&third);
     prepare(controller, tracker, 3);
     assert(first.get_light_id() == 2 && second.get_light_id() == 5);
+    controller.discovery_.phase = DiscoveryPhase::ENUMERATE; // explicit legacy round fixture, not boot behavior
     controller.discovery_io_ = TestController::DiscoveryIO::SCAN;
     for (uint8_t id : {4, 2, 5, 1, 3}) receive(controller, heartbeat(controller.mesh_key_, id), id);
     controller.finish_discovery_round_();
@@ -2182,11 +2195,11 @@ static void test_discovery_entities_restore_clear_repair()
 
     // The press clears the record and pushes the new state without any polling.
     clear_button.press();
-    assert(controller.discovery_.count == 0 && controller.discovery_.key_known == 0 &&
-           controller.discovery_.phase == DiscoveryPhase::FACTORY);
+    assert(controller.discovery_.count == 0 && controller.discovery_.key_known == 1 &&
+           controller.discovery_.phase == DiscoveryPhase::RETAINED);
     assert(slot.get_light_id() == 0); // slot unbound; heartbeat adoption no-ops
     assert(mac_sensor.state.empty());
-    assert(key_sensor.state == "unknown");
+    assert(key_sensor.state == "31323334");
 
     // The cleared record is visible in the file-backed preference store.
     {
@@ -2205,17 +2218,20 @@ static void test_discovery_entities_restore_clear_repair()
                 continue;
             cleared_record_found = true;
             // DiscoveryRecord: version@0 key@4 configured_key@8 candidate@12 phase@14 count@15 key_known@16
-            assert(payload[14] == 0 && payload[15] == 0 && payload[16] == 0);
+            assert(payload[14] == static_cast<uint8_t>(DiscoveryPhase::RETAINED) && payload[15] == 0 && payload[16] == 1);
         }
         assert(in && cleared_record_found);
     }
 
-    // A factory identity is claimed again under the fresh key (full re-pair loop).
+    // Pair explicitly under the retained key (full re-pair loop).
     const std::vector<uint8_t> factory{0x4e, 1, 2, 3, 0xe8, 0x70, 0x72, 0xf2, 0xe7, 0x70,
                                         0x2a, 0xa8, DEFAULT_ENCRYPT_KEY[0], DEFAULT_ENCRYPT_KEY[1],
                                         DEFAULT_ENCRYPT_KEY[2], DEFAULT_ENCRYPT_KEY[3]};
     test_advertisements.clear();
+    controller.pair_next_bulb();
     round(controller, tracker, factory);
+    assert(controller.pairing_candidate_count() == 1);
+    controller.pair_next_bulb();
     assert(controller.discovery_.count == 1 && controller.discovery_.bulbs[0].light_id == 1 &&
            !controller.discovery_.bulbs[0].claimed);
     assert(mac_sensor.state == "1: 70:e7:f2:72:70:e8 (pending)");
@@ -2274,24 +2290,22 @@ static void test_clear_pairing_keeps_runtime_override_key()
     assert(mac_sensor.state.empty()); // apply_mesh_key already cleared the bulbs
     assert(key_sensor.state == "31323334");
 
-    // The clear keeps the configured key and re-enumerates under it.
+    // Clear keeps the configured key but does not re-enumerate.
     clear_button.press();
     assert(controller.discovery_.count == 0 && controller.discovery_.candidate == 0);
     assert(controller.discovery_.key == configured);
     assert(controller.discovery_.key_known == 1 && controller.discovery_.runtime_override == 1);
-    assert(controller.discovery_.phase == DiscoveryPhase::ENUMERATE);
+    assert(controller.discovery_.phase == DiscoveryPhase::RETAINED);
     assert(controller.mesh_key_ == configured);
     assert(mac_sensor.state.empty());
     assert(key_sensor.state == "31323334"); // key unchanged: no state churn
 
-    // Re-enumeration under the kept key re-claims the bulb.
+    // No automatic re-enumeration; explicit pair starts the next session.
     test_advertisements.clear();
-    round(controller, tracker, heartbeat(configured, 1));
-    assert(controller.discovery_.count == 1 && controller.discovery_.bulbs[0].claimed &&
-           slot.get_light_id() == 1);
-    assert(controller.discovery_.key == configured && controller.mesh_key_ == configured);
-    assert(mac_sensor.state == "1: identity unknown (claimed)");
-    assert(key_sensor.state == "31323334");
+    for (int i = 0; i < 500; i++) { test_now += 10; controller.loop(); tracker.tick(controller); }
+    assert(test_advertisements.empty());
+    controller.pair_next_bulb();
+    assert(controller.pairing_state() == "searching");
 }
 
 // Read the file, not the preference stub's in-memory map, to model a restart.
@@ -2455,20 +2469,21 @@ static void test_timeout_without_recovery()
         prepare(reboot, reboot_tracker);
         run_quietly(reboot, reboot_tracker, 20000);
         assert(test_advertisements.size() == ads && reboot_tracker.starts == 0);
-        // With no saved bulbs, the existing owner reset safely opens a fresh window.
+        // Clear stays quiet; only an explicit Pair press starts a new owner session.
         reboot.clear_pairing();
         run_quietly(reboot, reboot_tracker, 500);
-        assert(reboot.discovery_.phase == DiscoveryPhase::FACTORY && test_advertisements.size() > ads);
-        // A retry must accept identities, not merely advertise a new WAKE.
+        assert(reboot.discovery_.phase == DiscoveryPhase::RETAINED && test_advertisements.size() == ads);
         const std::vector<uint8_t> factory{0x4e, 1, 2, 3, 1, 2, 3, 4, 5, 6,
                                          0x2a, 0xa8, 0x5e, 0x36, 0x7b, 0xc4};
+        reboot.pair_next_bulb();
         round(reboot, reboot_tracker, factory);
-        assert(reboot.discovery_.count == 1);
-        // Also retry the original, non-rebooted controller after timeout scan cleanup.
+        assert(reboot.pairing_candidate_count() == 1);
+        // Also start explicitly after timeout scan cleanup on the original controller.
         tracker.fail_start = false;
         controller.clear_pairing();
+        controller.pair_next_bulb();
         round(controller, tracker, factory);
-        assert(controller.discovery_.count == 1);
+        assert(controller.pairing_candidate_count() == 1);
     }
 }
 
@@ -2751,6 +2766,107 @@ static void pair_stable(const DiscoveryRecord &old, const TestController &c)
     for (unsigned i = 0; i < old.count; i++)
         assert(std::memcmp(&old.bulbs[i], &c.discovery_.bulbs[i], sizeof(DiscoveredBulb)) == 0);
 }
+static void test_issue61_clear_generated()
+{
+    const auto old = pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    c.clear_pairing();
+    assert(sensor.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
+    assert(c.discovery_.key == old.key && c.mesh_key_ == old.key && "Clear must retain the generated key");
+    assert(c.discovery_.phase == DiscoveryPhase::RETAINED && c.discovery_.count == 0);
+    pair_tick(c, t, 5000);
+    assert(test_advertisements.empty());
+    pair_next(c);
+    assert(pair_state(c) == "searching");
+}
+
+static void test_issue61_override()
+{
+    pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(c.apply_mesh_key("31323334"));
+    const auto key = c.mesh_key_;
+    c.clear_pairing();
+    assert(c.discovery_.phase == DiscoveryPhase::RETAINED && c.discovery_.runtime_override && c.mesh_key_ == key);
+    pair_tick(c,t,5000); assert(test_advertisements.empty());
+    pair_next(c); assert(pair_state(c) == "searching");
+    pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_candidates(c) == 1);
+    pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    bool found=false;
+    for (const auto &ad : test_advertisements) {
+        const auto body=pair_body(ad,key);
+        if (((body[0] >> 4) & 7) == 2) {
+            found=true; assert(std::equal(body.begin()+12,body.end(),key.begin()));
+        }
+    }
+    assert(found);
+}
+static void test_issue61_save_failure()
+{
+    for (int failure : {0, 1}) {
+        pair_mesh(1);
+        TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+        if (failure == 0) test_fail_save_key=1; else test_sync_fail_after=0;
+        c.clear_pairing(); test_fail_save_key=0; test_sync_fail_after=-1;
+        assert(pair_state(c) == "storage_error" && c.warning);
+        pair_tick(c,t,1000); assert(test_advertisements.empty());
+    }
+}
+static void test_issue61_boot()
+{
+    for (const auto phase : {DiscoveryPhase::FACTORY, DiscoveryPhase::RECOVERY, DiscoveryPhase::ENUMERATE, DiscoveryPhase::RETAINED}) {
+        auto old = pair_mesh(0); old.phase=phase;
+        assert(global_preferences->make_preference<DiscoveryRecord>(1,true).save(&old));
+        TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+        assert(c.mesh_key_ == old.key && c.discovery_.key == old.key);
+        pair_tick(c,t,35000); assert(test_advertisements.empty());
+    }
+    auto failed=pair_mesh(1); failed.phase=DiscoveryPhase::FAILED;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).save(&failed));
+    TestController stopped; esp32_ble_tracker::ESP32BLETracker st;
+    stopped.set_preference_key(1); stopped.set_discovery(&st,4,30,true); stopped.setup();
+    pair_tick(stopped,st,35000); assert(test_advertisements.empty());
+    auto old=pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.clear_pairing(); TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    assert(reboot.mesh_key_ == old.key && reboot.discovery_.count == 0);
+    pair_tick(reboot,rt,35000); assert(test_advertisements.empty());
+}
+static void test_issue61_stale_work()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    bool sent=false;
+    assert(c.queueCommand(1, {1,2,3}, [&sent]() { sent=true; }));
+    assert(c.queueCommand(2, {4,5,6}));
+    c.loop();
+    assert(!test_advertisements.empty());
+    const auto ads=test_advertisements.size();
+    c.clear_pairing();
+    esp_ble_gap_cb_param_t started{};
+    c.gap_event_handler(ESP_GAP_BLE_ADV_START_COMPLETE_EVT, &started);
+    pair_tick(c,t,5000);
+    assert(!sent && c.is_queue_empty() && test_advertisements.size() == ads);
+    assert(c.discovery_.count == 0);
+    pair_next(c);
+    for (int i=0; i<1000 && c.discovery_io_ != TestController::DiscoveryIO::SCAN; ++i) {
+        test_now+=10; c.loop(); t.tick(c);
+    }
+    assert(c.discovery_io_ == TestController::DiscoveryIO::SCAN);
+    c.clear_pairing();
+    pair_next(c); // new owner session can wait for old scan teardown
+    receive(c, pair_identity(9));
+    assert(c.pairing_candidate_count() == 0); // stale scan data cannot select a target
+    pair_tick(c,t,3000,{pair_identity(4)});
+    assert(c.pairing_candidate_count() == 1); // new scans do accept identities
+}
+static void test_issue61_busy()
+{
+    pair_mesh(3); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    pair_next(c); retry_pair(c);
+    assert(sensor.state == "Pairing active; press Pair to cancel or confirm");
+}
+
 static void test_pair_quiet_boot()
 {
     test_preferences.clear(); test_advertisements.clear();
@@ -2944,6 +3060,9 @@ static void test_stopped_factory_probe()
     c.set_preference_key(1); c.set_discovery(&t,4,1); c.setup();
     c.clear_pairing();
     pair_tick(c,t,2500,{pair_identity(4)});
+    assert(c.discovery_.count == 0 && test_advertisements.empty());
+    legacy_factory_fixture(c);
+    pair_tick(c,t,2500,{pair_identity(4)});
     assert(c.discovery_.count == 1 && !c.discovery_.bulbs[0].claimed && c.discovery_stopped_);
     retry_pair(c);
     std::cout << "STOPPED FACTORY RETRY observed state=" << pair_state(c)
@@ -2980,7 +3099,7 @@ static void test_retry_stopped_factory_empty()
     TestController c; esp32_ble_tracker::ESP32BLETracker t;
     FastconLight slot(0); slot.set_slot(1); slot.set_controller(&c); c.register_light(&slot);
     c.set_preference_key(1); c.set_discovery(&t,4,1); c.setup();
-    c.clear_pairing();
+    legacy_factory_fixture(c);
     const auto key = c.mesh_key_;
     pair_tick(c,t,2500,{pair_identity(4)});
     assert(c.discovery_.phase == DiscoveryPhase::FACTORY && c.discovery_stopped_);
@@ -3043,7 +3162,7 @@ static void test_retry_stopped_factory_partial()
         for (unsigned i = 0; i < slots.size(); ++i) {
             slots[i]->set_slot(i+1); slots[i]->set_controller(&c); c.register_light(slots[i]);
         }
-        c.set_preference_key(1); c.set_discovery(&t,4,4); c.setup(); c.clear_pairing();
+        c.set_preference_key(1); c.set_discovery(&t,4,4); c.setup(); legacy_factory_fixture(c);
         const auto key = c.mesh_key_;
         std::vector<std::vector<uint8_t>> identities{pair_identity(1),pair_identity(2),pair_identity(4)};
         if (pending == 2) identities.push_back(pair_identity(3));
@@ -3093,13 +3212,13 @@ static void test_retry_active_busy()
 {
     test_preferences.clear(); test_advertisements.clear();
     TestController factory; esp32_ble_tracker::ESP32BLETracker tf;
-    factory.set_preference_key(1); factory.set_discovery(&tf,4,10); factory.setup(); factory.clear_pairing();
+    factory.set_preference_key(1); factory.set_discovery(&tf,4,10); factory.setup(); legacy_factory_fixture(factory);
     pair_tick(factory,tf,1500,{pair_identity(4)});
     const auto old = factory.discovery_;
     assert(old.phase == DiscoveryPhase::FACTORY && old.count == 1 && !factory.discovery_stopped_);
     const auto ads = test_advertisements.size(); const auto scans = tf.starts;
     retry_pair(factory);
-    assert(pair_state(factory) == "busy" && factory.warning && !factory.discovery_stopped_);
+    assert(pair_state(factory) == "Factory session active; wait for it to finish" && factory.warning && !factory.discovery_stopped_);
     assert(std::memcmp(&factory.discovery_, &old, sizeof(old)) == 0);
     assert(test_advertisements.size() == ads && tf.starts == scans);
 
@@ -3108,7 +3227,7 @@ static void test_retry_active_busy()
     TestController pairing; esp32_ble_tracker::ESP32BLETracker tp;
     pair_boot(pairing,tp); pair_stage(pairing,tp);
     const auto reserved = pairing.discovery_;
-    retry_pair(pairing); assert(pair_state(pairing) == "busy");
+    retry_pair(pairing); assert(pair_state(pairing) == "Pairing active; press Pair to cancel or confirm");
     assert(std::memcmp(&pairing.discovery_, &reserved, sizeof(reserved)) == 0);
     pair_tick(pairing,tp,1500,{heartbeat(claimed.key,4)});
     assert(pair_state(pairing) == "success"); pair_stable(claimed,pairing);
@@ -3465,6 +3584,7 @@ int main(int argc, char **argv)
         test_independent_confirmation(); test_checksum_not_ownership();
     }
     if (argc == 1) {
+        test_issue61_clear_generated(); test_issue61_override(); test_issue61_save_failure(); test_issue61_boot(); test_issue61_busy(); test_issue61_stale_work();
         test_stopped_factory_probe();
         test_retry_stopped_factory_empty();
         test_retry_stopped_factory_partial();
@@ -3497,6 +3617,12 @@ int main(int argc, char **argv)
     }
     if (argc > 1) {
         const std::string which(argv[1]);
+        if (which == "issue61-stale") { test_issue61_stale_work(); return 0; }
+        if (which == "issue61-override") { test_issue61_override(); return 0; }
+        if (which == "issue61-save") { test_issue61_save_failure(); return 0; }
+        if (which == "issue61-boot") { test_issue61_boot(); return 0; }
+        if (which == "issue61-busy") { test_issue61_busy(); return 0; }
+        if (which == "issue61-clear-generated") { test_issue61_clear_generated(); return 0; }
         if (which == "stopped-factory") { test_stopped_factory_probe(); return 0; }
         if (which == "retry-stopped-factory-empty") { test_retry_stopped_factory_empty(); return 0; }
         if (which == "retry-stopped-factory-partial") { test_retry_stopped_factory_partial(); return 0; }

@@ -60,6 +60,7 @@ namespace esphome
                          (unsigned long) this->controller_->pairing_elapsed_seconds(),
                          (unsigned) this->controller_->pairing_wakes_scheduled());
                 state = message;
+                state += " reason=no_eligible_reply";
             }
             else if (state == "retrying")
                 state = "Retry active; power-cycle selected bulb";
@@ -67,10 +68,7 @@ namespace esphome
                 nullptr : this->controller_->pairing_selected();
             if (selected)
             {
-                char did[32];
-                snprintf(did, sizeof(did), " selected=%02x%02x%02x%02x%02x%02x", selected->did[5], selected->did[4],
-                         selected->did[3], selected->did[2], selected->did[1], selected->did[0]);
-                state += did;
+                state += " selected=" + diagnostic_did(selected->did);
                 if (this->controller_->pairing_attempts())
                 {
                     char attempts[100];
@@ -86,11 +84,12 @@ namespace esphome
             if (this->controller_->pairing_active() && this->controller_->pairing_selected() == nullptr)
             for (const auto &candidate : this->controller_->pairing_candidates())
             {
-                char did[16];
-                snprintf(did, sizeof(did), " %02x%02x%02x%02x%02x%02x", candidate.did[5], candidate.did[4],
-                         candidate.did[3], candidate.did[2], candidate.did[1], candidate.did[0]);
-                state += did;
+                state += " " + diagnostic_did(candidate.did);
             }
+            if (this->controller_->pairing_state() == "Window expired; press Pair and power-cycle bulbs, then select a DID")
+                state += this->controller_->pairing_candidate_count() > 1 ? " reason=multiple_awaiting_selection" : " reason=missed_deadline";
+            if (this->controller_->pairing_state() == "timeout_pending")
+                state += this->controller_->pairing_writes_scheduled() ? " reason=no_confirmation_after_write" : " reason=missed_deadline";
             if (this->state != state)
                 this->publish_state(state);
         }

@@ -234,6 +234,7 @@ namespace esphome
 
         void FastconController::setup()
         {
+            ESP_LOGI(TAG, "fastcon: rev=%s", this->revision_);
             ESP_LOGCONFIG(TAG, "Setting up Fastcon BLE Controller...");
             ESP_LOGCONFIG(TAG, "  Advertisement interval: %d-%d", this->adv_interval_min_, this->adv_interval_max_);
             ESP_LOGCONFIG(TAG, "  Advertisement duration: %dms", this->adv_duration_);

@@ -17,6 +17,14 @@ logger:
 
 api:
   actions:
+    # Pairing State lists DIDs left-to-right; call with a 1-based index, even
+    # when exactly one DID is shown, then press Pair next bulb again.
+    - action: fastcon_select_candidate
+      variables:
+        index: int
+      then:
+        - fastcon.select_pairing_candidate:
+            index: !lambda 'return index;'
     - action: set_fastcon_mesh_key
       variables:
         mesh_key: string
@@ -67,8 +75,9 @@ light:
     slot: 4
     default_transition_length: 0s
 
-# Press once to search, power-cycle one intended bulb, then press again after
-# Pairing State reports its sole factory DID. Retry never clears other mappings.
+# Press once to search, power-cycle the intended bulb, select its displayed DID
+# with fastcon_select_candidate, then press Pair again. Retry preserves mappings.
+# Clear Pairing is created automatically; it forgets assignments but retains the key.
 button:
   - platform: template
     name: Pair next bulb

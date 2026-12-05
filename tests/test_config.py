@@ -2,6 +2,7 @@
 
 import copy
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,6 +28,78 @@ class DiscoveryConfigTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, valid, output)
         if message:
             self.assertIn(message, output)
+
+    def test_codegen_stamps_component_checkout_revision(self):
+        config = copy.deepcopy(BASE)
+        revision = subprocess.check_output(
+            ["git", "-C", str(ROOT / "components/fastcon"), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+        with tempfile.TemporaryDirectory(prefix="fastcon-revision-") as directory:
+            path = Path(directory) / "test.yaml"
+            config["esphome"]["build_path"] = str(Path(directory) / "build")
+            path.write_text(yaml.safe_dump(config))
+            result = subprocess.run(
+                [os.environ.get("ESPHOME", "esphome"), "compile", "--only-generate", str(path)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            main_cpp = (Path(directory) / "build/src/main.cpp").read_text()
+            self.assertIn('set_revision("' + revision + '")', main_cpp)
+
+    def test_codegen_ignores_ambient_git_dir(self):
+        config = copy.deepcopy(BASE)
+        revision = subprocess.check_output(
+            ["git", "-C", str(ROOT / "components/fastcon"), "rev-parse", "--short", "HEAD"], text=True,
+        ).strip()
+        with tempfile.TemporaryDirectory(prefix="fastcon-git-env-") as directory:
+            root = Path(directory)
+            config["esphome"]["build_path"] = str(root / "build")
+            path = root / "test.yaml"
+            path.write_text(yaml.safe_dump(config))
+            env = dict(os.environ, GIT_DIR=str(root / "nonexistent"))
+            result = subprocess.run([os.environ.get("ESPHOME", "esphome"), "compile", "--only-generate", str(path)],
+                                    text=True, capture_output=True, check=False, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('set_revision("' + revision + '")', (root / "build/src/main.cpp").read_text())
+
+    def test_codegen_untracked_component_in_other_repo_is_unknown(self):
+        config = copy.deepcopy(BASE)
+        with tempfile.TemporaryDirectory(prefix="fastcon-foreign-git-") as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "unrelated.txt").write_text("unrelated repository\n")
+            subprocess.run(["git", "-C", str(root), "add", "unrelated.txt"], check=True)
+            env = dict(os.environ, GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                       GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "fixture"], check=True, env=env)
+            shutil.copytree(ROOT / "components", root / "components", ignore=shutil.ignore_patterns("__pycache__"))
+            config["external_components"][0]["source"]["path"] = str(root / "components")
+            config["esphome"]["build_path"] = str(root / "build")
+            path = root / "test.yaml"
+            path.write_text(yaml.safe_dump(config))
+            result = subprocess.run([os.environ.get("ESPHOME", "esphome"), "compile", "--only-generate", str(path)],
+                                    text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('set_revision("unknown")', (root / "build/src/main.cpp").read_text())
+
+    def test_codegen_git_failure_falls_back_to_unknown(self):
+        config = copy.deepcopy(BASE)
+        with tempfile.TemporaryDirectory(prefix="fastcon-no-git-") as directory:
+            root = Path(directory)
+            fake_git = root / "git"
+            fake_git.write_text("#!/bin/sh\nexit 1\n")
+            fake_git.chmod(0o755)
+            config["esphome"]["build_path"] = str(root / "build")
+            path = root / "test.yaml"
+            path.write_text(yaml.safe_dump(config))
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get("PATH", ""))
+            result = subprocess.run(
+                [os.environ.get("ESPHOME", "esphome"), "compile", "--only-generate", str(path)],
+                text=True, capture_output=True, check=False, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('set_revision("unknown")', (root / "build/src/main.cpp").read_text())
 
     def test_example_with_placeholder_secrets(self):
         result = subprocess.run(

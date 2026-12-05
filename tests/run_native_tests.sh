@@ -6,7 +6,7 @@ mkdir -p "$TMPDIR"
 BUILD="$(mktemp -d "$TMPDIR/fastcon-tests.XXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
 CXX="${CXX:-g++}"
-FLAGS=(-std=c++17 -Wall -Wextra -Werror -Itests/stubs -Icomponents/fastcon)
+FLAGS=(-std=c++17 -Wall -Wextra -Werror '-DFASTCON_REVISION="testrev"' -Itests/stubs -Icomponents/fastcon)
 if [[ "${FASTCON_SANITIZE:-0}" == 1 ]]; then
     FLAGS+=(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
 fi

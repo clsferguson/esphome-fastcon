@@ -5,6 +5,9 @@
 #include "esphome/core/defines.h"
 #include "esphome/core/preferences.h"
 #include "discovery.h"
+#ifndef FASTCON_REVISION
+#define FASTCON_REVISION "unknown"
+#endif
 #if defined(USE_FASTCON_DISCOVERY) || defined(USE_ESP32_BLE_TRACKER)
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
 #endif
@@ -42,6 +45,7 @@ namespace esphome
             FastconController() = default;
 
             void set_preference_key(uint32_t key) { preference_key_ = key; }
+            void set_revision(const char *revision) { revision_ = revision; }
             bool apply_mesh_key(const std::string &key);
 #ifdef USE_FASTCON_DISCOVERY
             const DiscoveryRecord &discovery_record() const { return discovery_; }
@@ -55,6 +59,7 @@ namespace esphome
             const std::string &pairing_state() const { return pairing_state_; }
             uint32_t pairing_elapsed_seconds() const { return pairing_elapsed_seconds_; }
             uint8_t pairing_wakes_scheduled() const { return pairing_wakes_; }
+            uint8_t pairing_writes_scheduled() const { return pairing_writes_; }
             uint8_t pairing_attempts() const {
                 const auto *selected = pairing_selected();
                 return selected ? pairing_attempts_[selected - discovery_.bulbs.data()] : 0;
@@ -187,6 +192,7 @@ namespace esphome
             bool parse_state_device_(const esp32_ble_tracker::ESPBTDevice &device);
             bool is_self_device_(const esp32_ble_tracker::ESPBTDevice &device);
 #endif
+            const char *revision_{FASTCON_REVISION};
             uint32_t preference_key_{0};
             ESPPreferenceObject preference_;
             bool discovery_loaded_{false};
@@ -207,7 +213,10 @@ namespace esphome
             FastconPairingSensor *pairing_sensor_{nullptr};
             std::string pairing_state_{"idle"};
             std::vector<DiscoveredBulb> pairing_candidates_; // session only; at most 16 distinct DIDs
+            std::vector<std::array<uint8_t, 6>> pairing_observed_dids_; // bounded diagnostic-only deduplication
+            bool pairing_observed_overflow_{false};
             bool pairing_active_{false};
+            const char *pairing_operation_{"pair_next"};
             bool pairing_confirmed_{false};
             bool pairing_selection_save_failed_{false}; // never confirm a stale target after a failed save
             bool pairing_factory_seen_{false};
@@ -223,6 +232,7 @@ namespace esphome
             uint8_t identify_id_{0};
             uint32_t owner_session_started_{0};
             void expire_owner_session_();
+            void log_owner_terminal_(const char *op, const char *reason, uint32_t started, uint8_t target = 255);
             void reset_owner_io_();
             bool begin_pairing_();
             void end_pairing_(const char *state, bool warning);

@@ -193,12 +193,16 @@ namespace esphome
         bool FastconController::import_mesh(const std::string &text, const std::vector<uint8_t> &light_ids,
                                              bool replace_existing)
         {
+            const uint32_t operation_started = millis();
             std::array<uint8_t, 4> key{};
-            if (!parse_mesh_key(text, key))
+            if (!parse_mesh_key(text, key)) {
+                this->log_owner_terminal_("import", "rejected:invalid_input", operation_started);
                 return false;
+            }
             if (!replace_existing)
             {
                 this->report_pairing_("import_requires_deliberate_replacement", true);
+                this->log_owner_terminal_("import", "rejected:replacement_required", operation_started);
                 return false;
             }
             if (this->tracker_ == nullptr || this->pairing_active_ || this->identify_active_ || this->import_listening_ ||
@@ -216,10 +220,13 @@ namespace esphome
                         "Enumeration active; wait for it to finish" :
                     "Radio busy; wait for it to stop, then retry import";
                 this->report_pairing_(reason, true);
+                this->log_owner_terminal_("import", this->adv_state_ == AdvertiseState::RADIO_UNKNOWN ? "rejected:radio_error" : "rejected:busy", operation_started);
                 return false;
             }
-            if (light_ids.size() > this->max_lights_)
+            if (light_ids.size() > this->max_lights_) {
+                this->log_owner_terminal_("import", "rejected:invalid_input", operation_started);
                 return false;
+            }
             std::array<bool, 256> seen{};
             DiscoveryRecord candidate{};
             candidate.key = key;
@@ -237,12 +244,16 @@ namespace esphome
                     unknown = true; // zero is an unknown slot, never a group-0 command
                     continue;
                 }
-                if (seen[id])
+                if (seen[id]) {
+                    this->log_owner_terminal_("import", "rejected:invalid_input", operation_started);
                     return false;
+                }
                 seen[id] = true;
                 for (auto *light : this->lights_)
-                    if (light->get_slot() == 0 && light->get_light_id() == id)
+                    if (light->get_slot() == 0 && light->get_light_id() == id) {
+                        this->log_owner_terminal_("import", "rejected:invalid_input", operation_started);
                         return false; // do not silently steal an explicit address
+                    }
                 auto &bulb = candidate.bulbs[i];
                 // Same owner-supplied slot/number preserves DID, MAC and provenance byte-for-byte.
                 if (i < this->discovery_.count && this->discovery_.bulbs[i].light_id == id &&
@@ -258,6 +269,7 @@ namespace esphome
             if (!this->save_owner_discovery_(candidate))
             {
                 this->report_pairing_("storage_error", true);
+                this->log_owner_terminal_("import", "rejected:storage_error", operation_started);
                 return false;
             }
             this->clear_queue_for_key_change_();
@@ -283,21 +295,25 @@ namespace esphome
             if (this->mac_sensor_ != nullptr) this->mac_sensor_->refresh();
             if (this->key_sensor_ != nullptr) this->key_sensor_->refresh();
             this->report_pairing_(unknown ? "import_listening" : "import_saved", false);
+            if (!unknown) this->log_owner_terminal_("import", "success", this->owner_session_started_);
             return true;
         }
 
         bool FastconController::identify_light(uint8_t light_id, bool confirm_visible)
         {
+            const uint32_t operation_started = millis();
             this->expire_owner_session_();
             if (this->pairing_active_ || this->import_listening_)
             {
                 this->report_pairing_(this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
                                       "Import listening; wait for it to finish", true);
+                this->log_owner_terminal_("identify", "rejected:busy", operation_started);
                 return false;
             }
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
             {
                 this->report_pairing_("radio_unknown", true);
+                this->log_owner_terminal_("identify", "rejected:radio_error", operation_started);
                 return false;
             }
             if (this->tracker_ == nullptr || light_id == 0 || this->discovery_failed_ ||
@@ -311,6 +327,8 @@ namespace esphome
                     this->report_pairing_("Factory session active; wait for it to finish", true);
                 else if (this->discovery_.phase == DiscoveryPhase::ENUMERATE)
                     this->report_pairing_("Enumeration active; wait for it to finish", true);
+                this->log_owner_terminal_("identify", light_id == 0 ? "rejected:invalid_id" :
+                    this->discovery_failed_ ? "rejected:storage_error" : "rejected:unavailable", operation_started);
                 return false;
             }
             if (confirm_visible)
@@ -319,6 +337,7 @@ namespace esphome
                 {
                     if (this->identify_active_)
                         this->report_pairing_("Identify active; confirm selected light or wait", true);
+                    this->log_owner_terminal_("identify", "rejected:no_selection", operation_started);
                     return false;
                 }
                 // Explicit owner attestation, never a send callback or a control echo.
@@ -330,6 +349,10 @@ namespace esphome
                         candidate.key_known = 1;
                         if (!this->save_owner_discovery_(candidate))
                         {
+                            this->log_owner_terminal_("identify", "storage_error", this->owner_session_started_, i);
+                            this->identify_active_ = false;
+                            this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
+                            this->reset_owner_io_();
                             this->report_pairing_("storage_error", true);
                             return false;
                         }
@@ -338,16 +361,22 @@ namespace esphome
                             this->pairing_attempts_[i] = 0;
                             if (!this->save_pairing_attempts_())
                             {
+                                this->log_owner_terminal_("identify", "storage_error", this->owner_session_started_, i);
+                                this->identify_active_ = false;
+                                this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
+                                this->reset_owner_io_();
                                 this->report_pairing_("storage_error", true);
                                 return false;
                             }
                         }
                         this->bind_slots_();
+                        this->log_owner_terminal_("identify", "success", this->owner_session_started_, i);
                         this->identify_active_ = false;
                         this->reset_owner_io_();
                         this->report_pairing_("identify_manual", false);
                         return true;
                     }
+                this->log_owner_terminal_("identify", "rejected:no_selection", operation_started);
                 return false;
             }
             if (this->identify_active_ || this->adv_state_ != AdvertiseState::IDLE ||
@@ -355,6 +384,7 @@ namespace esphome
             {
                 this->report_pairing_(this->identify_active_ ? "Identify active; wait for it to finish" :
                                       "Radio busy; wait for it to stop, then retry Identify", true);
+                this->log_owner_terminal_("identify", "rejected:busy", operation_started);
                 return false;
             }
             // The selected address is never inferred or swept. Reserve unknown numbers
@@ -365,10 +395,15 @@ namespace esphome
             if (index == this->discovery_.count)
             {
                 for (auto *light : this->lights_)
-                    if (light->get_slot() == 0 && light->get_light_id() == light_id)
+                    if (light->get_slot() == 0 && light->get_light_id() == light_id) {
+                        this->log_owner_terminal_("identify", "rejected:address_reserved", operation_started);
                         return false;
+                    }
                 index = this->free_bulb_index_();
-                if (index == 255) return false;
+                if (index == 255) {
+                    this->log_owner_terminal_("identify", "rejected:no_slot", operation_started);
+                    return false;
+                }
                 auto candidate = this->discovery_;
                 candidate.dismiss_clear_notice();
                 if (index == candidate.count) candidate.count++;
@@ -376,6 +411,7 @@ namespace esphome
                 candidate.bulbs[index].light_id = light_id;
                 if (!this->save_owner_discovery_(candidate))
                 {
+                    this->log_owner_terminal_("identify", "storage_error", operation_started);
                     this->report_pairing_("storage_error", true);
                     return false;
                 }
@@ -390,6 +426,21 @@ namespace esphome
             return true;
         }
 
+        void FastconController::log_owner_terminal_(const char *op, const char *reason, uint32_t started, uint8_t target)
+        {
+            std::string did = "none";
+            char slot[5] = "none";
+            unsigned recorded = 0;
+            if (target < this->discovery_.count) {
+                const auto &b = this->discovery_.bulbs[target];
+                did = diagnostic_did(b.did);
+                snprintf(slot, sizeof(slot), "%u", (unsigned) target + 1);
+                recorded = this->pairing_attempts_[target];
+            }
+            ESP_LOGI(TAG, "pairing: op=%s rev=%s reason=%s elapsed_ms=%lu candidates=0 did=%s slot=%s wakes=0 writes=0 recorded=%u",
+                     op, this->revision_, reason, (unsigned long) (millis() - started), did.c_str(), slot, recorded);
+        }
+
         void FastconController::expire_owner_session_()
         {
             if (!this->import_listening_ && !this->identify_active_)
@@ -399,6 +450,14 @@ namespace esphome
                 return;
             const char *outcome = this->import_listening_ ?
                 (this->import_status_seen_ ? "import_listen_verified" : "import_listen_inconclusive") : "identify_inconclusive";
+            uint8_t selected = 255;
+            if (this->identify_active_)
+                for (uint8_t i = 0; i < this->discovery_.count; i++)
+                    if (this->discovery_.bulbs[i].light_id == this->identify_id_) { selected = i; break; }
+            this->log_owner_terminal_(this->import_listening_ ? "import" : "identify",
+                                      radio_unknown ? "radio_error" : this->import_status_seen_ && this->import_listening_ ? "success" :
+                                      this->import_listening_ ? "no_eligible_reply" : "missed_deadline",
+                                      this->owner_session_started_, selected);
             this->import_listening_ = false;
             this->identify_active_ = false;
             this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
@@ -464,6 +523,7 @@ namespace esphome
                 {
                     // A write may already have reached this bulb: retain the
                     // pending assignment but revoke the active radio session.
+                    this->log_owner_terminal_("pair_next", "rejected:selection_locked", millis());
                     this->end_pairing_("Selection unchanged; Retry pending to confirm or Clear Pairing to discard", true);
                     return;
                 }
@@ -478,6 +538,7 @@ namespace esphome
                     {
                         this->pairing_selection_save_failed_ = true;
                         this->report_pairing_("storage_error", true);
+                        this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
                         return;
                     }
                     this->pairing_selection_save_failed_ = false;
@@ -486,6 +547,7 @@ namespace esphome
                 }
                 this->report_pairing_(this->pairing_active_ && millis() - this->pairing_started_ < PAIRING_DEADLINE_MS ?
                     "Invalid index; select then Pair" : "Stale index; restart Pair", true);
+                this->log_owner_terminal_("pair_next", "rejected:invalid_index", millis());
                 return;
             }
             const uint8_t slot = this->pairing_target_ < this->discovery_.count ?
@@ -495,6 +557,7 @@ namespace esphome
             if (slot == 255 || number == 0)
             {
                 this->report_pairing_("No free slot; back up and review mappings", true);
+                this->log_owner_terminal_("pair_next", "rejected:no_slot", millis());
                 return;
             }
             // The selected target uses an ordinary v1 pending entry (claimed=0);
@@ -510,6 +573,7 @@ namespace esphome
                     this->pairing_attempts_[slot] = previous;
                     this->pairing_selection_save_failed_ = true;
                     this->report_pairing_("storage_error", true);
+                    this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
                     return;
                 }
             }
@@ -523,6 +587,7 @@ namespace esphome
                 // Never leave an earlier selection confirmable after a failed replacement.
                 this->pairing_selection_save_failed_ = true;
                 this->report_pairing_("storage_error", true);
+                this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
                 return;
             }
             this->pairing_selection_save_failed_ = false;
@@ -533,6 +598,33 @@ namespace esphome
 
         void FastconController::end_pairing_(const char *state, bool warning)
         {
+            const std::string outcome(state);
+            const char *reason = outcome == "no_eligible_identity" ? "no_eligible_reply" :
+                outcome == "Window expired; press Pair and power-cycle bulbs, then select a DID" ?
+                    (this->pairing_candidates_.size() > 1 ? "multiple_awaiting_selection" : "missed_deadline") :
+                outcome == "timeout_pending" ? (this->pairing_writes_ ? "no_confirmation_after_write" : "missed_deadline") :
+                outcome == "radio_error" || outcome == "radio_unknown" ? "radio_error" :
+                outcome == "success" ? "success" :
+                outcome == "storage_error" ? "storage_error" :
+                outcome == "pending_retry" ? "pending_mismatch" :
+                outcome == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard" ? "selection_locked" :
+                outcome == "Too many candidates; power fewer bulbs and press Pair again" ? "multiple_awaiting_selection" :
+                outcome == "Attempt counter full; clear pairing after backup" ? "counter_full" :
+                outcome == "cancelled" || outcome == "cancelled_pending" ? "cancelled" : "other";
+            std::string did = "none";
+            char slot[5] = "none";
+            unsigned recorded = 0;
+            if (this->pairing_target_ < this->discovery_.count)
+            {
+                const auto &b = this->discovery_.bulbs[this->pairing_target_];
+                did = diagnostic_did(b.did);
+                snprintf(slot, sizeof(slot), "%u", (unsigned) this->pairing_target_ + 1);
+                recorded = this->pairing_attempts_[this->pairing_target_];
+            }
+            ESP_LOGI(TAG, "pairing: op=%s rev=%s reason=%s elapsed_ms=%lu candidates=%u%s did=%s slot=%s wakes=%u writes=%u recorded=%u",
+                     this->pairing_operation_, this->revision_, reason, (unsigned long) (millis() - this->pairing_started_),
+                     (unsigned) this->pairing_observed_dids_.size(), this->pairing_observed_overflow_ ? "+" : "", did.c_str(), slot, (unsigned) this->pairing_wakes_,
+                     (unsigned) this->pairing_writes_, recorded);
             this->pairing_active_ = false;
             this->pairing_confirmed_ = false;
             this->drop_queued_({}, {DISCOVERY_QUEUE_KEY});
@@ -598,6 +690,7 @@ namespace esphome
             // re-enable its expired deadline and legacy multi-target provisioning.
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
                 this->discovery_.phase = DiscoveryPhase::RETAINED;
+            this->pairing_operation_ = "pair_next";
             this->pairing_active_ = true;
             this->pairing_confirmed_ = false;
             this->pairing_selection_save_failed_ = false;
@@ -608,6 +701,8 @@ namespace esphome
             this->pairing_factory_seen_ = false;
             this->pairing_target_ = 255;
             this->pairing_candidates_.clear();
+            this->pairing_observed_dids_.clear();
+            this->pairing_observed_overflow_ = false;
             this->discovery_stopped_ = false;
             this->discovery_failed_ = false;
             this->failure_reported_ = false;
@@ -627,16 +722,21 @@ namespace esphome
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
             {
                 this->report_pairing_("radio_unknown", true);
+                this->log_owner_terminal_("pair_next", "rejected:radio_error", millis());
                 return;
             }
             if (this->pairing_active_)
             {
-                if (millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+                if (millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS) {
+                    this->log_owner_terminal_("pair_next", "rejected:deadline", millis());
                     return; // the next loop reports expiry; never authorize after the deadline
+                }
                 if (this->pairing_confirmed_)
                     this->end_pairing_("cancelled_pending", true);
-                else if (this->pairing_selection_save_failed_)
+                else if (this->pairing_selection_save_failed_) {
                     this->report_pairing_("storage_error", true);
+                    this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
+                }
                 else if (this->pairing_target_ < this->discovery_.count)
                 {
                     this->pairing_confirmed_ = true;
@@ -644,14 +744,17 @@ namespace esphome
                 }
                 else if (this->pairing_candidates_.empty())
                     this->end_pairing_("cancelled", true);
-                else
+                else {
                     this->report_pairing_("Select a listed DID, then press Pair", true);
+                    this->log_owner_terminal_("pair_next", "rejected:no_selection", millis());
+                }
                 return;
             }
             if (this->import_listening_ || this->identify_active_)
             {
                 this->report_pairing_(this->import_listening_ ? "Import listening; wait for it to finish" :
                                       "Identify active; wait for it to finish", true);
+                this->log_owner_terminal_("pair_next", "rejected:busy", millis());
                 return;
             }
             if (this->tracker_ == nullptr ||
@@ -662,12 +765,14 @@ namespace esphome
                                       this->discovery_.phase == DiscoveryPhase::FACTORY ?
                                       "Factory session active; wait for it to finish" :
                                       "Enumeration active; wait for it to finish", true);
+                this->log_owner_terminal_("pair_next", this->tracker_ == nullptr ? "rejected:unavailable" : "rejected:busy", millis());
                 return;
             }
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 if (this->discovery_.bulbs[i].pending())
                 {
                     this->report_pairing_("pending_retry", true);
+                    this->log_owner_terminal_("pair_next", "rejected:pending_retry", millis());
                     return;
                 }
             // Imported slot maps retain their existing full-capacity interlock.
@@ -678,10 +783,12 @@ namespace esphome
                     if (this->discovery_.bulbs[i].claimed == 3)
                     {
                         this->report_pairing_("full", true);
+                        this->log_owner_terminal_("pair_next", "rejected:full", millis());
                         return;
                     }
             }
-            this->begin_pairing_();
+            if (!this->begin_pairing_())
+                this->log_owner_terminal_("pair_next", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
         }
 
         void FastconController::retry_pending()
@@ -689,17 +796,20 @@ namespace esphome
             if (this->pairing_active_)
             {
                 this->report_pairing_("Pairing active; press Pair to cancel or confirm", true);
+                this->log_owner_terminal_("retry", "rejected:busy", millis());
                 return;
             }
             if (this->import_listening_ || this->identify_active_)
             {
                 this->report_pairing_(this->import_listening_ ? "Import listening; wait for it to finish" :
                                       "Identify active; wait for it to finish", true);
+                this->log_owner_terminal_("retry", "rejected:busy", millis());
                 return;
             }
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
             {
                 this->report_pairing_("radio_unknown", true);
+                this->log_owner_terminal_("retry", "rejected:radio_error", millis());
                 return;
             }
             if ((this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_) ||
@@ -708,6 +818,7 @@ namespace esphome
                 this->report_pairing_(this->discovery_.phase == DiscoveryPhase::FACTORY ?
                                       "Factory session active; wait for it to finish" :
                                       "Enumeration active; wait for it to finish", true);
+                this->log_owner_terminal_("retry", "rejected:busy", millis());
                 return;
             }
             uint8_t index = 255;
@@ -720,10 +831,14 @@ namespace esphome
             if (index == 255)
             {
                 this->report_pairing_("no_pending", true);
+                this->log_owner_terminal_("retry", "rejected:no_pending", millis());
                 return;
             }
-            if (!this->begin_pairing_())
+            if (!this->begin_pairing_()) {
+                this->log_owner_terminal_("retry", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
                 return;
+            }
+            this->pairing_operation_ = "retry";
             this->pairing_target_ = index;
             this->pairing_confirmed_ = true;
             this->report_pairing_("retrying", false);
@@ -733,6 +848,11 @@ namespace esphome
         {
             if (!this->pairing_active_)
                 return false;
+            if (std::find(this->pairing_observed_dids_.begin(), this->pairing_observed_dids_.end(), did) == this->pairing_observed_dids_.end())
+            {
+                if (this->pairing_observed_dids_.size() < 64) this->pairing_observed_dids_.push_back(did);
+                else this->pairing_observed_overflow_ = true;
+            }
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 if (this->discovery_.bulbs[i].did == did)
                 {
@@ -904,7 +1024,16 @@ namespace esphome
         // In-flight advertisements still require their normal stop handshake.
         void FastconController::clear_pairing()
         {
+            const uint32_t clear_started = millis();
             this->report_pairing_("Clearing assignments; back up key and mappings; use import_mesh", true);
+            if (this->import_listening_)
+                this->log_owner_terminal_("import", "cleared", this->owner_session_started_);
+            if (this->identify_active_) {
+                uint8_t selected = 255;
+                for (uint8_t i = 0; i < this->discovery_.count; i++)
+                    if (this->discovery_.bulbs[i].light_id == this->identify_id_) { selected = i; break; }
+                this->log_owner_terminal_("identify", "cleared", this->owner_session_started_, selected);
+            }
             this->import_listening_ = false;
             this->identify_active_ = false;
             // The deliberate destructive reset is NOT a pair-next session.
@@ -953,6 +1082,7 @@ namespace esphome
                 else
                     this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
             }
+            this->log_owner_terminal_("clear", this->pairing_state_ == "storage_error" ? "storage_error" : "success", clear_started);
         }
 
         void FastconController::bind_slots_()
@@ -1042,8 +1172,7 @@ namespace esphome
                 }
             }
             if (confirmation == 1) this->mesh_key_confirmed_ = true;
-            ESP_LOGI(TAG, "Discovered light_id=%u mesh_key=%02X%02X%02X%02X", bulb.light_id,
-                     this->mesh_key_[0], this->mesh_key_[1], this->mesh_key_[2], this->mesh_key_[3]);
+            ESP_LOGI(TAG, "Discovered light_id=%u", bulb.light_id);
             this->bind_slots_();
         }
 
@@ -1126,6 +1255,7 @@ namespace esphome
                             candidate.bulbs[index].claimed = 1;
                             if (!this->save_owner_discovery_(candidate))
                             {
+                                this->log_owner_terminal_("import", "storage_error", this->owner_session_started_);
                                 this->import_listening_ = false;
                                 this->report_pairing_("storage_error", true);
                                 continue;
@@ -1138,9 +1268,14 @@ namespace esphome
                 }
                 if (this->identify_active_ && id == this->identify_id_)
                 {
+                    uint8_t selected = 255;
                     for (uint8_t i = 0; i < this->discovery_.count; i++)
-                        if (this->discovery_.bulbs[i].light_id == id)
+                        if (this->discovery_.bulbs[i].light_id == id) {
+                            selected = i;
                             this->confirm_bulb_(i);
+                        }
+                    this->log_owner_terminal_("identify", this->discovery_failed_ ? "storage_error" : "success",
+                                              this->owner_session_started_, selected);
                     this->identify_active_ = false;
                     this->reset_owner_io_();
                     this->report_pairing_(this->discovery_failed_ ? "storage_error" : "identify_verified", this->discovery_failed_);

@@ -3,7 +3,11 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <sstream>
+#include <map>
+#include <cctype>
 #include <unistd.h>
+#include "esphome/core/log.h"
 #include "fastcon_controller.h"
 #include "fastcon_discovery_entity.h"
 #include "fastcon_light.h"
@@ -76,6 +80,9 @@ public:
         }
     }
 };
+
+static void assert_full_diagnostic_line(const std::string &op, const std::string &reason,
+                                        const std::map<std::string, std::string> &expected = {});
 
 static std::vector<uint8_t> heartbeat(const std::array<uint8_t, 4> &key, uint8_t id)
 {
@@ -2815,7 +2822,9 @@ static void test_issue61_save_failure()
         pair_mesh(1);
         TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
         if (failure == 0) test_fail_save_key=1; else test_sync_fail_after=0;
+        test_log_info_lines.clear();
         c.clear_pairing(); test_fail_save_key=0; test_sync_fail_after=-1;
+        assert_full_diagnostic_line("clear", "storage_error", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
         assert(pair_state(c) == "storage_error" && c.warning);
         pair_tick(c,t,1000); assert(test_advertisements.empty());
     }
@@ -2997,7 +3006,7 @@ static void test_issue64_recovery_stages()
             assert(s.state == "cancelled_pending selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
         } else {
             test_now += 35000; c.loop(); t.tick(c);
-            assert(s.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+            assert(s.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware reason=no_confirmation_after_write");
         }
         const auto saved=c.discovery_;
         TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
@@ -3127,7 +3136,7 @@ static void test_issue62_timeout_without_selection()
     pair_next(c); pair_tick(c,t,35000,{pair_identity(4)});
     assert(c.discovery_.count == 0 && "expiry without selection must not reserve a target");
     assert(pair_writes() == 0);
-    assert(sensor.state == "Window expired; press Pair and power-cycle bulbs, then select a DID");
+    assert(sensor.state == "Window expired; press Pair and power-cycle bulbs, then select a DID reason=missed_deadline");
 }
 
 static void test_issue62_overflow_candidates()
@@ -3187,8 +3196,10 @@ static void test_issue62_selection_storage_failure()
         pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
         const auto before=c.discovery_;
         if (failure == 2) test_fail_save_key=1; else test_sync_fail_after=failure;
+        test_log_info_lines.clear();
         select_pair_candidate(c,2);
         test_fail_save_key=0; test_sync_fail_after=-1;
+        assert_full_diagnostic_line("pair_next", "rejected:storage_error", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
         assert(pair_state(c) == "storage_error" && pair_writes() == 0);
         assert(std::memcmp(&before,&c.discovery_,sizeof(before)) == 0);
         assert(global_preferences->sync());
@@ -3205,7 +3216,7 @@ static void test_issue62_expiry_after_selection()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
     assert(c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 5);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved");
+    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved reason=missed_deadline");
 }
 static void test_issue62_reboot_after_lost_confirmation()
 {
@@ -3237,7 +3248,7 @@ static void test_issue62_selection_survives_restart()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved");
+    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved reason=missed_deadline");
     const auto writes=pair_writes(); retry_pair(c);
     assert(sensor.state == "Retry active; power-cycle selected bulb selected=060504030205 stage=reserved");
     pair_tick(c,t,5000,{pair_identity(5)});
@@ -3252,7 +3263,7 @@ static void test_issue62_selection_survives_restart()
     assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
     retry_pair(reboot); pair_tick(reboot,rt,35000,{pair_identity(4)});
     assert(pair_state(reboot) == "timeout_pending");
-    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
+    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware reason=missed_deadline");
     assert(reboot.discovery_.bulbs[0].did[0] == 5);
 }
 
@@ -3263,7 +3274,7 @@ static void test_issue63_no_eligible_terminal()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,35000);
     assert(pair_state(c) == "no_eligible_identity");
-    assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled; press Pair and power-cycle bulbs");
+    assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled; press Pair and power-cycle bulbs reason=no_eligible_reply");
     pair_mesh(0);
     TestController d; esp32_ble_tracker::ESP32BLETracker dt; pair_boot(d,dt);
     pair_next(d); pair_tick(d,dt,35000,{pair_identity(4)});
@@ -3274,7 +3285,7 @@ static void test_issue63_no_eligible_terminal()
     pair_next(e); esp32_ble::test_ble.active = false;
     pair_tick(e,et,35000); esp32_ble::test_ble.active = true;
     assert(pair_state(e) == "no_eligible_identity");
-    assert(quiet.state == "No bulb found; 30 s, 0 WAKE scheduled; press Pair and power-cycle bulbs");
+    assert(quiet.state == "No bulb found; 30 s, 0 WAKE scheduled; press Pair and power-cycle bulbs reason=no_eligible_reply");
 }
 
 static void test_pair_shared_mac()
@@ -3300,7 +3311,7 @@ static void test_pair_fourth()
     TestController c; esp32_ble_tracker::ESP32BLETracker t;
     FastconLight fourth(0); fourth.set_slot(4); fourth.set_controller(&c); c.register_light(&fourth);
     light::LightState fourth_state; fourth_state.output = &fourth; fourth.setup_state(&fourth_state);
-    pair_boot(c,t); pair_stage(c,t);
+    pair_boot(c,t); test_log_info_lines.clear(); pair_stage(c,t);
     DiscoveryRecord saved{};
     assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
     assert(saved.count == 4 && saved.bulbs[3].light_id == 4 && !saved.bulbs[3].claimed);
@@ -3318,6 +3329,7 @@ static void test_pair_fourth()
     assert(!c.discovery_.bulbs[3].claimed);
     pair_tick(c,t,1500,{heartbeat(old.key,4)});
     assert(pair_state(c) == "success" && fourth.get_light_id() == 4 && c.ready());
+    assert_full_diagnostic_line("pair_next", "success", {{"candidates", "1"}, {"did", "060504030204"}, {"slot", "4"}});
     pair_stable(old,c);
     pair_tick(c,t,1000);
     receive(c,state_heartbeat(old.key,4,0xbf));
@@ -3358,8 +3370,10 @@ static void test_pair_lost()
     DiscoveryRecord saved{};
     assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
     assert(saved.count == 4 && saved.key == old.key && saved.bulbs[3].did[0] == 4 && saved.bulbs[3].light_id == 4 && !saved.bulbs[3].claimed);
+    test_log_info_lines.clear();
     retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > n);
     pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
+    assert_full_diagnostic_line("retry", "success", {{"did", "060504030204"}, {"slot", "4"}});
     pair_stable(old,c);
 }
 static void test_pair_reboot()
@@ -3401,10 +3415,14 @@ static void test_pair_cancel_storage()
 {
     const auto old = pair_mesh(3);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t); pair_stage(c,t);
+    test_log_info_lines.clear();
     pair_next(c); // a third press cancels an already-confirmed session
+    assert_full_diagnostic_line("pair_next", "cancelled", {{"slot", "4"}, {"did", "060504030204"}});
     pair_tick(c,t,35000); assert(pair_state(c) == "cancelled_pending" && pair_writes() == 0);
     assert(c.discovery_.count == 4); pair_stable(old,c);
+    test_log_info_lines.clear();
     retry_pair(c); test_storage_ok = false; pair_tick(c,t,4000,{pair_identity(4)}); test_storage_ok = true;
+    assert_full_diagnostic_line("retry", "storage_error", {{"slot", "4"}, {"did", "060504030204"}});
     assert(pair_writes() == 0 && pair_state(c) == "storage_error");
 }
 
@@ -3826,12 +3844,14 @@ static void test_quiet_import_failure()
 static void test_quiet_import_listen(bool status)
 {
     pair_mesh(4); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    test_log_info_lines.clear();
     assert(quiet_import(c,"31323334",{}));
     assert(pair_state(c)=="import_listening");
     pair_tick(c,t,31000,status?std::vector<std::vector<uint8_t>>{independent_status(c.mesh_key_,7,0xbf)}:
                             std::vector<std::vector<uint8_t>>{c.single_control(1,{0xff})});
     assert(test_advertisements.empty() && c.is_queue_empty() && t.starts>0);
     assert(pair_state(c)==(status?"import_listen_verified":"import_listen_inconclusive"));
+    assert_full_diagnostic_line("import", status ? "success" : "no_eligible_reply", {{"elapsed_ms", "30000"}, {"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
     assert(c.discovery_.count==(status?1:0));
     if(status) assert(c.discovery_.bulbs[0].light_id==7 && c.discovery_.bulbs[0].claimed==1);
     const auto scans=t.starts; pair_tick(c,t,60000);
@@ -3867,6 +3887,7 @@ static void test_identify_confirmation(bool status)
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     assert(!identify(c,1,true)); // cannot confirm without an explicit identify session
     assert(!identify(c,0));
+    test_log_lines.clear(); test_log_info_lines.clear();
     assert(identify(c,1));
     assert(pair_state(c)=="identify_will_light_selected_address");
     assert(c.queue_.size()==1);
@@ -3881,6 +3902,12 @@ static void test_identify_confirmation(bool status)
     else assert(identify(c,1,true));
     assert(c.discovery_.bulbs[0].claimed==(status?1:2));
     assert(pair_state(c)==(status?"identify_verified":"identify_manual"));
+    assert_full_diagnostic_line("identify", "success", {{"slot", "1"}, {"wakes", "0"}, {"writes", "0"}});
+    bool diagnostic = false;
+    for (const auto &line : test_log_lines)
+        if (line.find("pairing: op=identify ") != std::string::npos && line.find("reason=success") != std::string::npos &&
+            line.find("slot=1") != std::string::npos) diagnostic = true;
+    assert(diagnostic && "identify confirmation terminal diagnostic missing");
     DiscoveryRecord saved{}; assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
     assert(saved.bulbs[0].claimed==(status?1:2));
     pair_tick(c,t,31000); assert(test_advertisements.size()==1);
@@ -3982,11 +4009,19 @@ static void test_owner_save_rollback(bool listen)
         pair_boot(c,t);
         if (listen) assert(quiet_import(c,"31323334",{}));
         const auto before = c.discovery_;
+        test_log_info_lines.clear();
         if (failure == 2) test_fail_save_key = 1;
         else test_sync_fail_after = failure;
         if (listen) receive(c,independent_status(c.mesh_key_,7,0xff));
         else assert(!identify(c,7));
         test_sync_fail_after = -1; test_fail_save_key = 0;
+        if (listen) {
+            assert_full_diagnostic_line("import", "storage_error", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+            bool found = false;
+            for (const auto &line : test_log_info_lines)
+                if (line.find("pairing: op=import ") != std::string::npos && line.find("reason=storage_error") != std::string::npos) found = true;
+            assert(found && "listen storage terminal diagnostic missing");
+        }
         assert(sensor.state == "storage_error" && c.is_queue_empty());
         assert(std::memcmp(&before, &c.discovery_, sizeof(DiscoveryRecord)) == 0);
         DiscoveryRecord durable{};
@@ -4063,8 +4098,649 @@ static void review_clear_persist(bool unknown)
     assert(as.state == "idle"); // dismissed warning must not reappear after another owner action
 }
 
+static void assert_full_diagnostic_line(const std::string &op, const std::string &reason,
+                                        const std::map<std::string, std::string> &expected)
+{
+    for (const auto &line : test_log_info_lines) {
+        if (line.rfind("pairing: ", 0) != 0) continue;
+        std::istringstream stream(line.substr(9));
+        std::map<std::string, std::string> fields;
+        std::string token;
+        while (stream >> token) {
+            const auto separator = token.find('=');
+            assert(separator != std::string::npos && separator > 0 && separator + 1 < token.size());
+            assert(fields.emplace(token.substr(0, separator), token.substr(separator + 1)).second);
+        }
+        if (fields["op"] != op || fields["reason"] != reason) continue;
+        assert(fields.size() == 10);
+        assert(fields["rev"] == "testrev");
+        for (const auto *name : {"elapsed_ms", "wakes", "writes", "recorded"}) {
+            const auto &value = fields[name];
+            assert(!value.empty());
+            for (unsigned char c : value) assert(std::isdigit(c));
+        }
+        const auto &candidates = fields["candidates"];
+        assert(!candidates.empty());
+        if (candidates != "64+") for (unsigned char c : candidates) assert(std::isdigit(c));
+        const auto &did = fields["did"];
+        if (did != "none") {
+            assert(did.size() == 12);
+            for (unsigned char c : did) assert(std::isxdigit(c));
+        }
+        const auto &slot = fields["slot"];
+        if (slot != "none") {
+            assert(!slot.empty());
+            for (unsigned char c : slot) assert(std::isdigit(c));
+            assert(std::stoul(slot) >= 1 && std::stoul(slot) <= 16);
+        }
+        for (const auto &item : expected) {
+            if (fields.at(item.first) != item.second)
+                std::cerr << "diagnostic field " << item.first << " expected=" << item.second << " actual=" << fields.at(item.first) << '\n';
+            assert(fields.at(item.first) == item.second);
+        }
+        return;
+    }
+    assert(false && "expected complete diagnostic not found");
+}
+
+static void test_revision_setup_log()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    test_log_lines.clear(); test_log_info_lines.clear();
+    pair_boot(c, t);
+    bool found = false;
+    for (const auto &line : test_log_lines)
+        found |= line == "fastcon: rev=testrev";
+    assert(found && "setup revision missing");
+}
+
+static void test_unknown_did_sensor(bool staged)
+{
+    pair_mesh(0, !staged);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
+    if (staged) {
+        auto frame = pair_identity(4);
+        std::fill(frame.begin() + 4, frame.begin() + 10, 0);
+        pair_next(c); pair_tick(c,t,2000,{frame});
+        assert(sensor.state == "Select index; then press Pair stage=seen none");
+    } else {
+        c.discovery_.bulbs[0].did = {};
+        retry_pair(c);
+        assert(sensor.state == "Retry active; power-cycle selected bulb selected=none stage=reserved");
+        test_log_info_lines.clear();
+        pair_tick(c,t,30100);
+        assert_full_diagnostic_line("retry", "missed_deadline", {{"did", "none"}, {"slot", "1"}});
+    }
+}
+
+static void test_identify_unknown_did_diagnostic()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    assert(c.import_mesh("31323334", {7}, true));
+    assert(c.identify_light(7));
+    test_log_info_lines.clear();
+    assert(c.identify_light(7, true));
+    // Imported address-only records have no factory identity. Zero bytes must
+    // not be presented as a real DID in the terminal diagnostic.
+    assert_full_diagnostic_line("identify", "success", {{"did", "none"}, {"slot", "1"}, {"wakes", "0"}, {"writes", "0"}});
+}
+
+static void test_retry_other_pending_reason()
+{
+    auto r = pair_mesh(0,true);
+    r.count = 2;
+    r.bulbs[1].light_id = 2;
+    r.bulbs[1].did = {2,2,3,4,5,6};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1,true).save(&r));
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    test_log_info_lines.clear();
+    retry_pair(c); pair_tick(c,t,2000,{pair_identity(2)});
+    assert(pair_state(c) == "pending_retry");
+    // Encountering a different saved pending identity is not an owner cancellation.
+    assert_full_diagnostic_line("retry", "pending_mismatch");
+}
+
+static void test_retry_candidate_overflow_diagnostic()
+{
+    pair_mesh(3,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    std::vector<std::vector<uint8_t>> responses;
+    for (unsigned i = 1; i <= 65; ++i) {
+        auto frame = pair_identity(static_cast<uint8_t>(i));
+        responses.push_back(frame);
+    }
+    test_log_info_lines.clear();
+    retry_pair(c); pair_tick(c,t,30100,responses);
+    // The target DID is observed and therefore key-write attempts are possible.
+    assert_full_diagnostic_line("retry", "no_confirmation_after_write", {{"candidates", "64+"}, {"did", "060504030204"}, {"slot", "4"}});
+}
+
+static void test_owner_session_radio_terminal(const std::string &op)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    if (op == "identify") assert(c.identify_light(1));
+    else assert(c.import_mesh("31323334", {}, true));
+    test_log_info_lines.clear();
+    c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+    pair_tick(c,t,10);
+    assert_full_diagnostic_line(op, "radio_error", {{"candidates", "0"}, {"wakes", "0"}, {"writes", "0"}});
+}
+
+static void test_extra_identify_rejection_fields(const std::string &scenario)
+{
+    pair_mesh(scenario == "no_slot" ? 4 : 1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconLight explicit_light(7);
+    if (scenario == "address_reserved") { explicit_light.set_controller(&c); c.register_light(&explicit_light); }
+    if (scenario == "unavailable") c.tracker_ = nullptr;
+    test_log_info_lines.clear();
+    assert(!c.identify_light(scenario == "address_reserved" ? 7 : 5));
+    assert_full_diagnostic_line("identify", "rejected:" + scenario,
+                                {{"candidates", "0"}, {"did", "none"}, {"slot", "none"},
+                                 {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+}
+
+static void test_extra_pair_rejection_fields(const std::string &scenario)
+{
+    pair_mesh(scenario == "full" ? 0 : 1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    if (scenario == "busy") assert(c.identify_light(1));
+    else if (scenario == "full") assert(c.import_mesh("31323334", {1,2,3,4}, true));
+    else if (scenario == "unavailable") c.tracker_ = nullptr;
+    else if (scenario == "no_selection") { pair_next(c); pair_tick(c,t,1500,{pair_identity(5)}); }
+    test_log_info_lines.clear();
+    pair_next(c);
+    assert_full_diagnostic_line("pair_next", "rejected:" + scenario,
+                                {{"candidates", "0"}, {"did", "none"}, {"slot", "none"},
+                                 {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+}
+
+static void test_pair_counter_full_diagnostic()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_stage(c,t);
+    c.pairing_attempts_[0] = 255;
+    c.pairing_round_ = 2;
+    test_log_info_lines.clear();
+    c.send_pairing_round_();
+    assert_full_diagnostic_line("pair_next", "counter_full", {{"candidates", "1"}, {"did", "060504030204"}, {"slot", "1"}, {"writes", "0"}, {"recorded", "255"}});
+}
+
+static void test_pair_timeout_diagnostic()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    pair_next(c);
+    pair_tick(c, t, 30100);
+    assert_full_diagnostic_line("pair_next", "no_eligible_reply", {{"elapsed_ms", "30000"}, {"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=pair_next ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "reason=no_eligible_reply", "elapsed_ms=30000",
+                                  "candidates=0", "did=none", "slot=none", "wakes=", "writes=", "recorded="})
+            assert(line.find(field) != std::string::npos);
+    }
+    assert(found && "terminal diagnostic missing");
+}
+
+static void test_pair_multiple_diagnostic()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    pair_next(c);
+    pair_tick(c, t, 30100, {pair_identity(4), pair_identity(5)});
+    assert_full_diagnostic_line("pair_next", "multiple_awaiting_selection", {{"elapsed_ms", "30000"}, {"candidates", "2"}, {"did", "none"}, {"slot", "none"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=pair_next ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "reason=multiple_awaiting_selection", "elapsed_ms=30000",
+                                  "candidates=2", "did=none", "slot=none", "wakes=", "writes=", "recorded="})
+            assert(line.find(field) != std::string::npos);
+    }
+    assert(found && "terminal diagnostic missing");
+}
+
+static void test_pair_other_diagnostics(const std::string &scenario)
+{
+    pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    if (scenario == "deadline") {
+        pair_next(c); pair_tick(c, t, 30100, {pair_identity(4)});
+    } else if (scenario == "unconfirmed") {
+        pair_stage(c, t); pair_tick(c, t, 30100, {pair_identity(4)});
+        assert(pair_writes() > 0);
+    } else {
+        pair_next(c); c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+        pair_tick(c, t, 10);
+    }
+    const std::string reason = scenario == "deadline" ? "missed_deadline" :
+                               scenario == "unconfirmed" ? "no_confirmation_after_write" : "radio_error";
+    if (scenario == "unconfirmed")
+        assert_full_diagnostic_line("pair_next", reason, {{"candidates", "1"}, {"did", "060504030204"}, {"slot", "4"}});
+    else if (scenario == "deadline")
+        assert_full_diagnostic_line("pair_next", reason, {{"candidates", "1"}, {"did", "none"}, {"slot", "none"}, {"writes", "0"}, {"recorded", "0"}});
+    else
+        assert_full_diagnostic_line("pair_next", reason, {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=pair_next ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "elapsed_ms=", "candidates=", "did=", "slot=", "wakes=", "writes=", "recorded="})
+            assert(line.find(field) != std::string::npos);
+        assert(line.find("reason=" + reason) != std::string::npos);
+        if (scenario == "unconfirmed") {
+            assert(line.find("did=060504030204") != std::string::npos);
+            assert(line.find("slot=4") != std::string::npos);
+            assert(line.find("writes=0") == std::string::npos);
+        }
+    }
+    assert(found && "terminal diagnostic missing");
+}
+
+static void test_retry_diagnostic()
+{
+    pair_mesh(3, true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    retry_pair(c); pair_tick(c, t, 30100);
+    assert_full_diagnostic_line("retry", "missed_deadline", {{"elapsed_ms", "30000"}, {"candidates", "0"}, {"did", "060504030204"}, {"slot", "4"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=retry ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "reason=missed_deadline", "elapsed_ms=30000", "candidates=0",
+                                  "did=060504030204", "slot=4", "wakes=", "writes=0", "recorded=0"})
+            assert(line.find(field) != std::string::npos);
+    }
+    assert(found && "retry diagnostic missing");
+}
+
+static void test_pair_rejection_evidence(const std::string &scenario)
+{
+    pair_mesh(scenario == "no_slot" ? 4 : 1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    if (scenario == "selection_locked") pair_stage(c,t);
+    else { pair_next(c); pair_tick(c,t,1500,{pair_identity(5)}); }
+    test_log_info_lines.clear();
+    if (scenario == "deadline") { test_now += 30000; pair_next(c); }
+    else select_pair_candidate(c, scenario == "selection_locked" ? 0 : 1);
+    const std::string wanted = "reason=rejected:" + scenario;
+    assert_full_diagnostic_line("pair_next", "rejected:" + scenario, {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    if (scenario == "selection_locked") assert_full_diagnostic_line("pair_next", "selection_locked");
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=pair_next ") != std::string::npos && line.find(wanted) != std::string::npos &&
+            line.find("rev=testrev") != std::string::npos && line.find("elapsed_ms=") != std::string::npos &&
+            line.find("candidates=") != std::string::npos && line.find("did=") != std::string::npos &&
+            line.find("slot=") != std::string::npos && line.find("wakes=") != std::string::npos &&
+            line.find("writes=") != std::string::npos && line.find("recorded=") != std::string::npos) found = true;
+    assert(found && "rejection diagnostic missing fields");
+}
+
+static void test_select_invalid_diagnostic()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
+    test_log_info_lines.clear(); select_pair_candidate(c,2);
+    assert_full_diagnostic_line("pair_next", "rejected:invalid_index", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=pair_next ") != std::string::npos && line.find("reason=rejected:invalid_index") != std::string::npos) found = true;
+    assert(found && "invalid candidate selection diagnostic missing");
+}
+
+static void test_identify_sidecar_storage_terminal()
+{
+    pair_mesh(0,true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.pairing_attempts_[0] = 1;
+    assert(c.identify_light(1));
+    test_log_info_lines.clear();
+    test_fail_save_key = 1 ^ 0x4154544dU;
+    assert(!c.identify_light(1, true));
+    test_fail_save_key = 0;
+    assert_full_diagnostic_line("identify", "storage_error", {{"wakes", "0"}, {"writes", "0"}, {"slot", "1"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=identify ") != std::string::npos && line.find("reason=storage_error") != std::string::npos) found = true;
+    assert(found && "identify sidecar failure terminal missing");
+    pair_tick(c,t,31000);
+    assert(c.pairing_state() == "storage_error");
+}
+
+static void test_identify_storage_terminal(bool confirmation)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    if (confirmation) assert(c.identify_light(1));
+    test_log_info_lines.clear();
+    test_storage_ok = false;
+    const bool accepted = c.identify_light(confirmation ? 1 : 2, confirmation);
+    test_storage_ok = true;
+    assert(!accepted);
+    assert_full_diagnostic_line("identify", "storage_error", {{"wakes", "0"}, {"writes", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=identify ") != std::string::npos && line.find("reason=storage_error") != std::string::npos) found = true;
+    assert(found && "identify storage failure terminal missing");
+    pair_tick(c,t,31000);
+    assert(c.pairing_state() == "storage_error" && "storage terminal must not later become an identify timeout");
+}
+
+static void test_clear_interrupt_diagnostic(const std::string &op)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    if (op == "identify") assert(c.identify_light(1));
+    else assert(c.import_mesh("31323334", {}, true));
+    test_log_info_lines.clear();
+    pair_tick(c,t,1000);
+    c.clear_pairing();
+    assert_full_diagnostic_line(op, "cleared", {{"elapsed_ms", "1000"}, {"wakes", "0"}, {"writes", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=" + op + " ") != std::string::npos && line.find("reason=cleared") != std::string::npos &&
+            line.find("rev=testrev") != std::string::npos && line.find("elapsed_ms=1000") != std::string::npos &&
+            line.find("candidates=") != std::string::npos && line.find("did=") != std::string::npos &&
+            line.find("slot=") != std::string::npos && line.find("wakes=") != std::string::npos &&
+            line.find("writes=") != std::string::npos && line.find("recorded=") != std::string::npos) found = true;
+    assert(found && "interrupted operation diagnostic missing");
+}
+
+static void test_pair_pending_rejection()
+{
+    pair_mesh(3, true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    test_log_info_lines.clear(); pair_next(c);
+    assert_full_diagnostic_line("pair_next", "rejected:pending_retry", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=pair_next ") != std::string::npos && line.find("reason=rejected:pending_retry") != std::string::npos) found = true;
+    assert(found && "pending pairing rejection diagnostic missing");
+}
+
+static void test_pair_retry_radio_rejection(const std::string &op)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+    test_log_info_lines.clear();
+    if (op == "pair_next") pair_next(c); else retry_pair(c);
+    assert_full_diagnostic_line(op, "rejected:radio_error", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=" + op + " ") != std::string::npos &&
+            line.find("reason=rejected:radio_error") != std::string::npos) found = true;
+    assert(found && "radio rejection diagnostic missing");
+}
+
+static void test_retry_busy_diagnostic()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); test_log_info_lines.clear(); retry_pair(c);
+    assert_full_diagnostic_line("retry", "rejected:busy", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=retry ") != std::string::npos && line.find("reason=rejected:busy") != std::string::npos) found = true;
+    assert(found && "busy retry diagnostic missing");
+}
+
+static void test_rejected_retry_diagnostic()
+{
+    pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    retry_pair(c);
+    assert_full_diagnostic_line("retry", "rejected:no_pending", {{"elapsed_ms", "0"}, {"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=retry ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "reason=rejected:no_pending", "elapsed_ms=0", "candidates=0", "did=none", "slot=none", "wakes=0", "writes=0", "recorded=0"})
+            assert(line.find(field) != std::string::npos);
+    }
+    assert(found && "rejected retry diagnostic missing");
+}
+
+static void test_retry_distinct_dids_diagnostic()
+{
+    pair_mesh(3, true);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    retry_pair(c);
+    pair_tick(c, t, 30100, {pair_identity(4), pair_identity(5), pair_identity(4)});
+    assert_full_diagnostic_line("retry", "no_confirmation_after_write", {{"candidates", "2"}, {"did", "060504030204"}, {"slot", "4"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=retry ") == std::string::npos) continue;
+        found = true;
+        assert(line.find("candidates=2") != std::string::npos && "distinct observed DIDs were not counted");
+    }
+    assert(found);
+}
+
+static void test_import_rejection_diagnostic(const std::string &scenario)
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    if (scenario == "invalid_key") assert(!c.import_mesh("invalid", {1}, true));
+    else if (scenario == "consent") assert(!c.import_mesh("31323334", {1}, false));
+    else if (scenario == "duplicate") assert(!c.import_mesh("31323334", {1, 1}, true));
+    else { test_storage_ok = false; assert(!c.import_mesh("31323334", {1}, true)); test_storage_ok = true; }
+    const auto reason = scenario == "storage" ? "rejected:storage_error" : scenario == "consent" ? "rejected:replacement_required" : "rejected:invalid_input";
+    assert_full_diagnostic_line("import", reason, {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines)
+        if (line.find("pairing: op=import ") != std::string::npos && line.find(std::string("reason=") + reason) != std::string::npos &&
+            line.find("rev=testrev") != std::string::npos && line.find("elapsed_ms=") != std::string::npos &&
+            line.find("candidates=") != std::string::npos && line.find("did=") != std::string::npos &&
+            line.find("slot=") != std::string::npos && line.find("wakes=") != std::string::npos &&
+            line.find("writes=") != std::string::npos && line.find("recorded=") != std::string::npos) found = true;
+    assert(found && "import rejection diagnostic missing");
+}
+
+static void test_other_operation_diagnostic(const std::string &op)
+{
+    pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear(); test_log_info_lines.clear();
+    if (op == "clear") c.clear_pairing();
+    else if (op == "import") assert(c.import_mesh("31323334", {1}, true));
+    else if (op == "identify_success") {
+        assert(c.identify_light(1)); assert(c.identify_light(1, true));
+    } else { assert(c.identify_light(1)); pair_tick(c, t, 30100); }
+    const std::string log_op = op == "identify_success" ? "identify" : op;
+    const std::string expected_reason = op == "identify" ? "missed_deadline" : "success";
+    assert_full_diagnostic_line(log_op, expected_reason, {{"candidates", "0"}, {"wakes", "0"}, {"writes", "0"}});
+    bool found = false;
+    for (const auto &line : test_log_lines) {
+        if (line.find("pairing: op=" + log_op + " ") == std::string::npos) continue;
+        found = true;
+        for (const auto *field : {"rev=testrev", "elapsed_ms=", "candidates=", "did=", "slot=", "wakes=0", "writes=0", "recorded="})
+            assert(line.find(field) != std::string::npos);
+        assert(line.find("reason=" + expected_reason) != std::string::npos);
+    }
+    assert(found && "owner diagnostic missing");
+}
+
+static void test_identify_rejection_diagnostics()
+{
+    for (const std::string scenario : {"radio", "busy", "no_selection"}) {
+        pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+        if (scenario == "radio") c.adv_state_ = TestController::AdvertiseState::RADIO_UNKNOWN;
+        if (scenario == "busy") pair_next(c);
+        test_log_info_lines.clear();
+        assert(!c.identify_light(1, scenario == "no_selection"));
+        assert_full_diagnostic_line("identify", scenario == "radio" ? "rejected:radio_error" : scenario == "busy" ? "rejected:busy" : "rejected:no_selection", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+        bool found = false;
+        for (const auto &line : test_log_info_lines)
+            if (line.find("pairing: op=identify ") != std::string::npos && line.find("reason=rejected:") != std::string::npos)
+                found = true;
+        assert(found && "rejected identify path lacks diagnostic");
+    }
+}
+
+static void test_identify_invalid_terminal_diagnostic()
+{
+    pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_info_lines.clear();
+    assert(!c.identify_light(0));
+    assert_full_diagnostic_line("identify", "rejected:invalid_id", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
+    bool terminal = false;
+    for (const auto &line : test_log_info_lines)
+        if (line.find("pairing: op=identify ") != std::string::npos && line.find("reason=") != std::string::npos)
+            terminal = true;
+    assert(terminal && "rejected identify must emit terminal diagnostics");
+}
+
+static void test_timeout_discovery_silence_with_normal_traffic()
+{
+    const auto mesh = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    pair_stage(c, t);
+    pair_tick(c, t, 30100, {pair_identity(4)});
+    assert(pair_state(c) == "timeout_pending" && c.ready());
+    test_advertisements.clear();
+    assert(c.queueCommand(1, c.single_control(1, {0x80})));
+    pair_tick(c, t, 60000);
+    assert(!test_advertisements.empty() && "normal light command did not flow");
+    for (const auto &ad : test_advertisements) {
+        const auto body = pair_body(ad, mesh.key);
+        assert(((body[0] >> 4) & 7) == 5 && "discovery-family frame after timeout");
+        assert(body[5] == 1 && "unexpected normal-light target");
+    }
+}
+
+static void test_full_session_info_no_mesh_key()
+{
+    // The stub captures every component level; scan INFO/WARN/ERROR only, matching
+    // the default INFO threshold. ESPHome core's VERBOSE text-sensor log is not stubbed.
+    const auto old = pair_mesh(3);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    test_log_info_lines.clear();
+    pair_boot(c, t);
+    pair_stage(c, t);
+    pair_tick(c, t, 4000, {pair_identity(4)});
+    assert(pair_writes() > 0);
+    pair_tick(c, t, 1500, {heartbeat(old.key, 4)});
+    assert(pair_state(c) == "success");
+    assert(!test_log_info_lines.empty());
+    for (const auto &line : test_log_info_lines)
+        assert(line.find("31323334") == std::string::npos && "synthetic mesh key leaked at INFO");
+}
+
+static void test_confirmation_log_does_not_reveal_mesh_key()
+{
+    test_preferences.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    prepare(controller, tracker, 1);
+    controller.mesh_key_ = {0x31, 0x32, 0x33, 0x34};
+    controller.discovery_.count = 1;
+    controller.discovery_.bulbs[0].light_id = 1;
+    test_log_lines.clear(); test_log_info_lines.clear();
+    controller.confirm_bulb_(0);
+    assert(!test_log_lines.empty());
+    for (const auto &line : test_log_lines)
+        assert(line.find("31323334") == std::string::npos && "mesh key leaked in log");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1) { test_revision_setup_log(); test_pair_timeout_diagnostic(); test_pair_multiple_diagnostic(); test_retry_diagnostic();
+        test_pair_other_diagnostics("deadline"); test_pair_other_diagnostics("unconfirmed"); test_pair_other_diagnostics("radio");
+        test_other_operation_diagnostic("clear"); test_other_operation_diagnostic("import"); test_other_operation_diagnostic("identify"); test_other_operation_diagnostic("identify_success"); }
+    if (argc == 1) for (const auto *s : {"invalid_key", "consent", "duplicate", "storage"}) test_import_rejection_diagnostic(s);
+    if (argc > 1 && std::string(argv[1]).rfind("import-reject-", 0) == 0) {
+        test_import_rejection_diagnostic(std::string(argv[1]).substr(14)); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]).rfind("owner-diag-", 0) == 0) {
+        test_other_operation_diagnostic(std::string(argv[1]).substr(11)); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]).rfind("pair-diag-", 0) == 0) {
+        test_pair_other_diagnostics(std::string(argv[1]).substr(10)); return 0;
+    }
+    if (argc == 1) for (const auto *s : {"no_slot", "deadline", "selection_locked"}) test_pair_rejection_evidence(s);
+    if (argc > 1 && std::string(argv[1]).rfind("pair-rejection-evidence-", 0) == 0) {
+        test_pair_rejection_evidence(std::string(argv[1]).substr(24)); return 0;
+    }
+    if (argc == 1) { test_unknown_did_sensor(false); test_unknown_did_sensor(true); }
+    if (argc > 1 && std::string(argv[1]) == "unknown-did-selected") { test_unknown_did_sensor(false); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "unknown-did-staged") { test_unknown_did_sensor(true); return 0; }
+    if (argc == 1) test_identify_unknown_did_diagnostic();
+    if (argc > 1 && std::string(argv[1]) == "identify-unknown-did") { test_identify_unknown_did_diagnostic(); return 0; }
+    if (argc == 1) test_retry_other_pending_reason();
+    if (argc > 1 && std::string(argv[1]) == "retry-other-pending-reason") { test_retry_other_pending_reason(); return 0; }
+    if (argc == 1) test_retry_candidate_overflow_diagnostic();
+    if (argc > 1 && std::string(argv[1]) == "retry-candidate-overflow") { test_retry_candidate_overflow_diagnostic(); return 0; }
+    if (argc == 1) { test_owner_session_radio_terminal("import"); test_owner_session_radio_terminal("identify"); }
+    if (argc > 1 && std::string(argv[1]) == "import-radio-terminal") { test_owner_session_radio_terminal("import"); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "identify-radio-terminal") { test_owner_session_radio_terminal("identify"); return 0; }
+    if (argc == 1) for (const auto *s : {"no_slot", "address_reserved", "unavailable"}) test_extra_identify_rejection_fields(s);
+    if (argc > 1 && std::string(argv[1]).rfind("extra-identify-reject-", 0) == 0) { test_extra_identify_rejection_fields(std::string(argv[1]).substr(22)); return 0; }
+    if (argc == 1) for (const auto *s : {"busy", "full", "unavailable", "no_selection"}) test_extra_pair_rejection_fields(s);
+    if (argc > 1 && std::string(argv[1]).rfind("extra-pair-reject-", 0) == 0) { test_extra_pair_rejection_fields(std::string(argv[1]).substr(18)); return 0; }
+    if (argc == 1) test_pair_counter_full_diagnostic();
+    if (argc > 1 && std::string(argv[1]) == "pair-counter-full-diagnostic") { test_pair_counter_full_diagnostic(); return 0; }
+    if (argc == 1) test_select_invalid_diagnostic();
+    if (argc > 1 && std::string(argv[1]) == "select-invalid-diagnostic") { test_select_invalid_diagnostic(); return 0; }
+    if (argc == 1) test_identify_sidecar_storage_terminal();
+    if (argc > 1 && std::string(argv[1]) == "identify-storage-sidecar") { test_identify_sidecar_storage_terminal(); return 0; }
+    if (argc == 1) { test_identify_storage_terminal(false); test_identify_storage_terminal(true); }
+    if (argc > 1 && std::string(argv[1]) == "identify-storage-start") { test_identify_storage_terminal(false); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "identify-storage-confirm") { test_identify_storage_terminal(true); return 0; }
+    if (argc == 1) { test_clear_interrupt_diagnostic("identify"); test_clear_interrupt_diagnostic("import"); }
+    if (argc > 1 && std::string(argv[1]) == "clear-interrupt-identify") { test_clear_interrupt_diagnostic("identify"); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "clear-interrupt-import") { test_clear_interrupt_diagnostic("import"); return 0; }
+    if (argc == 1) test_pair_pending_rejection();
+    if (argc > 1 && std::string(argv[1]) == "pair-pending-reject") { test_pair_pending_rejection(); return 0; }
+    if (argc == 1) { test_pair_retry_radio_rejection("pair_next"); test_pair_retry_radio_rejection("retry"); }
+    if (argc > 1 && std::string(argv[1]) == "pair-radio-reject") { test_pair_retry_radio_rejection("pair_next"); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "retry-radio-reject") { test_pair_retry_radio_rejection("retry"); return 0; }
+    if (argc == 1) test_retry_busy_diagnostic();
+    if (argc > 1 && std::string(argv[1]) == "retry-busy-diagnostic") {
+        test_retry_busy_diagnostic(); return 0;
+    }
+    if (argc == 1) { test_retry_distinct_dids_diagnostic(); test_rejected_retry_diagnostic(); }
+    if (argc > 1 && std::string(argv[1]) == "retry-rejected") {
+        test_rejected_retry_diagnostic(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "retry-distinct-dids") {
+        test_retry_distinct_dids_diagnostic(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "retry-diagnostic") {
+        test_retry_diagnostic(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "revision-setup") {
+        test_revision_setup_log(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "pair-multiple-diagnostic") {
+        test_pair_multiple_diagnostic(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "pair-timeout-diagnostic") {
+        test_pair_timeout_diagnostic(); return 0;
+    }
+    if (argc == 1) { test_identify_invalid_terminal_diagnostic(); test_identify_rejection_diagnostics(); }
+    if (argc > 1 && std::string(argv[1]) == "identify-rejections") {
+        test_identify_rejection_diagnostics(); return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "identify-invalid-terminal") {
+        test_identify_invalid_terminal_diagnostic(); return 0;
+    }
+    if (argc == 1) test_timeout_discovery_silence_with_normal_traffic();
+    if (argc > 1 && std::string(argv[1]) == "timeout-discovery-silence") {
+        test_timeout_discovery_silence_with_normal_traffic(); return 0;
+    }
+    if (argc == 1) test_full_session_info_no_mesh_key();
+    if (argc > 1 && std::string(argv[1]) == "full-session-info-secret") {
+        test_full_session_info_no_mesh_key(); return 0;
+    }
+    if (argc == 1) test_confirmation_log_does_not_reveal_mesh_key();
+    if (argc > 1 && std::string(argv[1]) == "confirmation-log-secret") {
+        test_confirmation_log_does_not_reveal_mesh_key(); return 0;
+    }
     if (argc > 1) {
         const std::string s(argv[1]);
         if (s == "review-apply-pair") { review_apply_pair(); return 0; }

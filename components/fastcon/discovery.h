@@ -2,11 +2,22 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace esphome
 {
     namespace fastcon
     {
+        // Compact field display follows the existing reverse-wire DID convention.
+        inline std::string diagnostic_did(const std::array<uint8_t, 6> &did)
+        {
+            if (did == std::array<uint8_t, 6>{}) return "none";
+            char text[13];
+            std::snprintf(text, sizeof(text), "%02x%02x%02x%02x%02x%02x", did[5], did[4], did[3], did[2], did[1], did[0]);
+            return text;
+        }
+
         enum class DiscoveryPhase : uint8_t
         {
             FACTORY,

@@ -534,7 +534,7 @@ The owner sees a `Provisioning inactive` warning in the log. `Paired Lights` sti
 
 ### Persistence and runtime fallback
 
-Preferences normally survive firmware/OTA updates, **not a full flash erase**. Keep the controller `id` unchanged: it namespaces the record. Erasing flash or changing the ID loses the saved random key and mappings; preserve the one-time INFO discovery lines (`light_id` and eight-hex key) before doing so. App-based re-pairing can change the bulbs' key independently. Saved confirmed bulbs are never re-keyed automatically. Power-cycling other app-keyed bulbs into an active WAKE window explicitly allows reclaiming them with a new key. Mixed meshes need separate controllers or manual setup.
+Preferences normally survive firmware/OTA updates, **not a full flash erase**. Keep the controller `id` unchanged: it namespaces the record. Erasing flash or changing the ID loses the saved random key and mappings; securely back up the Mesh Key and Paired Lights sensors before doing so. INFO discovery lines do not print the key. App-based re-pairing can change the bulbs' key independently. Saved confirmed bulbs are never re-keyed automatically. Power-cycling other app-keyed bulbs into an active WAKE window explicitly allows reclaiming them with a new key. Mixed meshes need separate controllers or manual setup.
 
 **Legacy active fallback (not quiet import):** `fastcon.set_mesh_key` validates an eight-hex-character key, saves/applies it, drops queued old-key commands, and restarts low-ID enumeration for an auto controller without sending SET_KEY. It also accepts a lambda. For example, add a native API action to accept a recovered key from Home Assistant:
 
@@ -561,9 +561,38 @@ Clear is immediate and local, not a two-step confirmation: the actionable **Pair
 
 **Before pressing Clear Pairing**, securely back up the Mesh Key and the Paired Lights slot/number mappings. Clear forgets controller-side assignments and unbinds slots, but retains the current generated or runtime-override key. With `mesh_key: auto`, the controller may hold the only copy of that key; a later full erase or loss of the controller can discard it. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh) for backing up and restoring key and mappings using `fastcon.import_mesh` without radio commands. Clear does not erase bulb NVRAM or send WAKE, SET_KEY, enumeration or ON commands; an advertisement already in flight finishes its stop handshake. Reboot is passive. Press Pair next bulb deliberately to start a new session; SET_KEY installs the retained shared key. A storage failure reports `storage_error`, not a successful clear. Do not clear merely to retry a pending installation.
 
+### Field diagnostics
+
+At setup the controller logs `fastcon: rev=<short-hash|unknown>`. Code generation stamps the HEAD of the Git repository that tracks the component. A GitHub-sourced build stamps its cloned commit; an untracked component copy, a non-Git checkout or unavailable Git reports `unknown`. The revision does not describe uncommitted local changes.
+
+Terminal diagnostics use one INFO line:
+
+```text
+pairing: op=<operation> rev=<short-hash|unknown> reason=<reason> elapsed_ms=<n> candidates=<n|64+> did=<identity|none> slot=<n|none> wakes=<n> writes=<n> recorded=<n>
+```
+
+Operations are `pair_next`, `retry`, `clear`, `import`, and `identify`. `candidates` counts distinct factory DIDs observed during a pairing session, including already-owned responders; duplicate advertisements do not increase it. Tracking is bounded at 64 and `64+` indicates overflow. `did` uses the reversed display order; an all-zero/unknown DID is displayed as `none` in the diagnostic line and in staged or selected Pairing State text. `slot` is one-based. `wakes` and `writes` are scheduled in the current session, not evidence of radio delivery; `recorded` is the separate durable per-slot write-attempt counter and may reflect earlier sessions. Rejected actions use `reason=rejected:<why>` and zero session counts. Clear interrupts an active import or identify with `reason=cleared`.
+
+| Existing terminal outcome | Diagnostic category |
+| --- | --- |
+| `no_eligible_identity` | `no_eligible_reply` |
+| Expired unselected window with multiple DIDs, or candidate overflow | `multiple_awaiting_selection` |
+| Expired unselected window with one DID; `timeout_pending` without a session write | `missed_deadline` |
+| `timeout_pending` after a session write | `no_confirmation_after_write` |
+| `radio_error`, `radio_unknown` | `radio_error` |
+| `success`, manual Identify or verified import | `success` |
+| `storage_error`, full attempt counter, owner cancellation | `storage_error`, `counter_full`, `cancelled` respectively |
+| `pending_retry` after another saved pending DID appears | `pending_mismatch` |
+| `Selection unchanged; Retry pending to confirm or Clear Pairing to discard` | `selection_locked` |
+| Invalid, busy or otherwise rejected action | `rejected:<why>` |
+
+At logger level VERBOSE, ESPHome logs published sensor states, including the Mesh Key sensor; at the default INFO level it does not.
+
 ### Pairing State reference
 
 The table lists the **base value**; staged factory DID(s) can follow it in the sensor text. A terminal value stays visible after the operation stops — operational idle does not automatically change it to `idle`. This is not a bulb reachability sensor. Some invalid or out-of-sequence calls are rejected without a new sensor value; a stale value is not evidence that your latest call succeeded.
+
+Terminal sensor changes retain the base text and add a reason suffix: `No bulb found; ...` becomes `No bulb found; ... reason=no_eligible_reply`; `Window expired; press Pair and power-cycle bulbs, then select a DID` adds `reason=missed_deadline` for one candidate or `reason=multiple_awaiting_selection` for multiple candidates; and `Window expired; press Retry pending and power-cycle selected bulb` adds `reason=missed_deadline` when no write was scheduled in this session or `reason=no_confirmation_after_write` after a write. The selected DID and recorded-attempt stage, when present, come before that reason suffix. Identify states are unchanged.
 
 The stage suffix is `stage=seen` for staged identities, `selected=<DID> stage=reserved` for a persisted selection without recorded attempts, `selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` after recorded attempts, and `success` after independent confirmation. Counts record queued attempts, not delivery; a crash between persistence and queueing may leave the count one ahead. For records predating the counter blob, prior attempts unknown before this firmware.
 

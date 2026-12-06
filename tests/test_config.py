@@ -108,6 +108,36 @@ class DiscoveryConfigTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_concrete_config_rejects_foreign_key(self):
+        config = copy.deepcopy(BASE)
+        del config["fastcon"]["discovery"]
+        for entry in config["light"]:
+            entry["light_id"] = entry.pop("slot")
+            entry.pop("linked", None)
+        config["fastcon"]["mesh_key"] = "abcdefab"
+        self.validate(config, False, "ASCII digits")
+
+    def test_set_key_rejects_foreign_but_import_accepts(self):
+        config = copy.deepcopy(BASE)
+        config["button"][0]["on_press"][0]["fastcon.set_mesh_key"]["mesh_key"] = "abcdefab"
+        self.validate(config, False, "ASCII digits")
+        config["button"][0]["on_press"][0]["fastcon.set_mesh_key"]["mesh_key"] = "31323334"
+        config["button"][3]["on_press"][0]["fastcon.import_mesh"]["mesh_key"] = "abcdefab"
+        self.validate(config, True)
+
+    def test_mesh_key_space_and_omission(self):
+        config = copy.deepcopy(BASE)
+        del config["fastcon"]["mesh_key"]
+        self.validate(config, True)
+        del config["fastcon"]["discovery"]
+        for entry in config["light"]:
+            entry["light_id"] = entry.pop("slot")
+            entry.pop("linked", None)
+        config["fastcon"]["mesh_key"] = "31323334"
+        self.validate(config, True)
+        config["fastcon"]["mesh_key"] = "abcdefab"
+        self.validate(config, False)
+
     def test_defaults(self):
         config = copy.deepcopy(BASE)
         del config["fastcon"]["discovery"]

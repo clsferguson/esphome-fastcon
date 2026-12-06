@@ -28,8 +28,15 @@ namespace esphome
             {
                 this->discovery_ = saved;
                 this->discovery_loaded_ = true;
-                if (saved.runtime_override && saved.configured_key == this->configured_key_)
-                    this->mesh_key_ = saved.key;
+                this->mesh_key_ = saved.key;
+            }
+            else if (this->has_configured_key_)
+            {
+                this->discovery_.key = this->configured_key_;
+                this->discovery_.configured_key = this->configured_key_;
+                this->discovery_.key_known = 1;
+                this->discovery_.runtime_override = 1;
+                this->save_discovery_();
             }
         }
 
@@ -74,11 +81,21 @@ namespace esphome
             return true;
         }
 
+        static bool is_app_key(const std::array<uint8_t, 4> &key)
+        {
+            return std::all_of(key.begin(), key.end(), [](uint8_t c) { return c >= '0' && c <= '9'; });
+        }
+
         bool FastconController::apply_mesh_key(const std::string &text)
         {
             std::array<uint8_t, 4> key{};
             if (!parse_mesh_key(text, key))
                 return false;
+            if (!is_app_key(key))
+            {
+                ESP_LOGW(TAG, "Runtime mesh key must encode four ASCII digits");
+                return false;
+            }
 #ifdef USE_FASTCON_DISCOVERY
             if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
             {
@@ -272,6 +289,8 @@ namespace esphome
                 this->log_owner_terminal_("import", "rejected:storage_error", operation_started);
                 return false;
             }
+            if (!is_app_key(key))
+                ESP_LOGW(TAG, "Imported mesh is not sweep-reclaimable until re-keyed");
             this->clear_queue_for_key_change_();
             this->mesh_key_ = key;
             this->mesh_key_confirmed_ = false;
@@ -969,11 +988,16 @@ namespace esphome
             this->tracker_->set_scan_continuous(false);
             this->tracker_->set_scan_duration(1); // seconds; also stopped after each short burst
             this->tracker_->set_scan_active(false);
-            if (!this->discovery_loaded_ && this->discovery_.phase == DiscoveryPhase::FACTORY && this->discovery_.count == 0)
+            if (!this->discovery_loaded_ && !this->has_configured_key_ && this->discovery_.phase == DiscoveryPhase::FACTORY && this->discovery_.count == 0)
             {
-                const uint32_t random = random_uint32();
-                for (size_t i = 0; i < 4; i++)
-                    this->discovery_.key[i] = (random >> (8 * i)) & 0xff;
+                uint32_t value = random_uint32() % 10000;
+                for (size_t i = 0; i < 4; i++) {
+                    this->discovery_.key[i] = '0' + value % 10;
+                    value /= 10;
+                }
+                // Value 2 marks an unconfirmed planted key, without changing key_known
+                // (which also controls readiness). Older firmware treats it as true.
+                this->discovery_.runtime_override = 2;
                 // One SHARED controller key, not a different key per bulb: group 0 must work.
                 if (!this->save_discovery_())
                     this->discovery_failed_ = true;

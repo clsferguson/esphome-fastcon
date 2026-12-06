@@ -23,7 +23,7 @@ This repository is a fork of [dennispg/esphome-fastcon](https://github.com/denni
 - Per-light capabilities for RGB-only, white-only and single-white bulbs
 - Group control (all bulbs in a group change at the same instant)
 - The bulbs' built-in effects (flash and fade sequences) on group lights
-- Auto-Discovery (opt-in, `mesh_key: auto`): enroll factory-new or app-paired bulbs without the phone app, take over an existing working mesh without switching a light, and explicitly identify individual bulbs — see [Auto-Discovery](#auto-discovery)
+- Auto-Discovery (experimental; omit `mesh_key` or use `mesh_key: auto`): enroll factory-new or app-paired bulbs without the phone app, take over an existing working mesh without switching a light, and explicitly identify individual bulbs — see [Auto-Discovery](#auto-discovery)
 
 ## Configuration
 
@@ -85,7 +85,7 @@ button:
 
 #### Fastcon Controller
 
-- **mesh_key** (*Required*, string): The mesh key in hexadecimal format (8 characters/4 bytes), or `auto` to opt into [Auto-Discovery](#auto-discovery)
+- **mesh_key** (*Optional*, string): Omit or use `auto` for [Auto-Discovery](#auto-discovery). A concrete value is eight hex characters encoding four ASCII digits (for example, `31323334`).
 - **id** (*Optional*, ID): The ID to use for this controller component. Defaults to "fastcon_controller"
 - **adv_interval_min** (*Optional*, int): Minimum advertisement interval. Defaults to 0x20
 - **adv_interval_max** (*Optional*, int): Maximum advertisement interval. Defaults to 0x40
@@ -273,15 +273,17 @@ These layouts were worked out by analysing the brMesh Android app (5.92), for in
 
 ## Auto-Discovery
 
-Auto-discovery is **opt-in and experimental** (`mesh_key: auto`). FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. For radio confirmation of membership, only eligible independent status counts; the accepted heartbeat format is still a synthetic, not hardware-validated contract — see [Receiving bulb state](#receiving-bulb-state).
+Auto-discovery is **experimental** (omit `mesh_key` or set `mesh_key: auto`). FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. For radio confirmation of membership, only eligible independent status counts; the accepted heartbeat format is still a synthetic, not hardware-validated contract — see [Receiving bulb state](#receiving-bulb-state).
 
 ### How auto-discovery works
 
 The controller saves **one shared mesh key** and a record for each slot: the bulb's six-byte factory identity (DID), if known, its assigned light number, and its confirmation provenance (pending, independent/legacy, manual or owner import). A slot is an ESPHome entity; a light number is the address used on the radio. They need not be the same number.
 
+New keys use the app-style 10,000-value ASCII-digit space so a future sweep fallback can search it if a key is lost; this firmware does not currently perform that sweep. Read and securely back up the generated eight-hex value from the **Mesh Key** text sensor, including before pairing any bulbs. Configuration and `fastcon.set_mesh_key` accept only keys in that space. `fastcon.import_mesh` accepts any valid eight-hex key to recover a known foreign mesh, but warns if it is outside the space: that mesh is not sweep-reclaimable until its bulbs are re-keyed. Existing saved keys are honored as-is, including older keys outside the space; no bulbs are automatically re-keyed.
+
 - **You start provisioning.** An empty controller boots with no discovery advertising or scans. A finished controller does not resume provisioning, guess keys or automatically retry; it can still send your normal controls and, with claimed bulbs, run short passive telemetry scans. Reboot never resends unfinished owner-session commands. Persistence-only retries after a storage failure are not radio retries.
 - **Owner sessions are bounded.** Pair next bulb and Retry pending have a fixed **30-second deadline**, with at most **12 WAKE and 3 SET_KEY commands scheduled per session**. Sparse-import LISTEN and Identify also have 30-second windows; a known-mapping import finishes immediately. These are software command limits, not measured over-air packet counts. Clear Pairing is local and does not start a session.
-- **The saved key is reused.** It is randomly seeded once for a fresh controller. Pair next bulb, Retry pending and Identify never rotate it. Quiet import deliberately replaces it with the supplied key; Clear Pairing retains both generated and runtime-override keys.
+- **The saved key is reused.** On a fresh controller with no configured or persisted key, it is randomly seeded once as four ASCII digits (10,000 possible keys), like the app. Pair next bulb, Retry pending and Identify never rotate it. Quiet import deliberately replaces it with the supplied key; Clear Pairing retains both generated and runtime-override keys.
 - **Read the outcome, not just the light entity.** Reported owner-session states go to the **Pairing State** sensor and logs; warnings flag failures or deliberate lighting. The sensor retains the last reported state, with staged DID(s) appended, even after the session is operationally idle. An optimistic Home Assistant state is not confirmation from a bulb.
 - **An unknown radio stops work.** The `RADIO_UNKNOWN` interlock ends active owner sessions and blocks control writes, provisioning transmissions and discovery scans until a late successful advertising-stop completion clears it or you reboot. Ended sessions and discarded commands are not replayed.
 
@@ -536,7 +538,7 @@ The owner sees a `Provisioning inactive` warning in the log. `Paired Lights` sti
 
 Preferences normally survive firmware/OTA updates, **not a full flash erase**. Keep the controller `id` unchanged: it namespaces the record. Erasing flash or changing the ID loses the saved random key and mappings; securely back up the Mesh Key and Paired Lights sensors before doing so. INFO discovery lines do not print the key. App-based re-pairing can change the bulbs' key independently. Saved confirmed bulbs are never re-keyed automatically. Power-cycling other app-keyed bulbs into an active WAKE window explicitly allows reclaiming them with a new key. Mixed meshes need separate controllers or manual setup.
 
-**Legacy active fallback (not quiet import):** `fastcon.set_mesh_key` validates an eight-hex-character key, saves/applies it, drops queued old-key commands, and restarts low-ID enumeration for an auto controller without sending SET_KEY. It also accepts a lambda. For example, add a native API action to accept a recovered key from Home Assistant:
+**Legacy active fallback (not quiet import):** `fastcon.set_mesh_key` validates an eight-hex-character key encoding four ASCII digits, saves/applies it, drops queued old-key commands, and restarts low-ID enumeration for an auto controller without sending SET_KEY. It also accepts a lambda. For example, add a native API action to accept a recovered key from Home Assistant:
 
 ```yaml
 api:
@@ -551,7 +553,7 @@ api:
 
 The API action appears in Home Assistant's device actions (enable user-defined actions in the ESPHome integration if needed). Call it with the key from ADB. Alternatively a template button can run `fastcon.set_mesh_key: {mesh_key: "31323334"}`. Invalid runtime strings leave the current key untouched. Applying a key does **not** install that key into bulbs; it must already match them. Slot bindings are cleared and re-enumerated, so check their physical identities after switching meshes.
 
-In explicit-key configurations, runtime overrides persist when the action is configured and the compiled key is unchanged. Reflashing with a different explicit key takes precedence; configurations without this new action retain the original explicit-key boot/control behavior.
+A concrete configuration key seeds the preference when no key has been saved. On later boots the saved key takes precedence, even if the configured value changes; this avoids silently losing access to already-keyed bulbs. Use a deliberate runtime action to change it.
 
 ### Inspecting and clearing pairing state
 
@@ -672,7 +674,7 @@ While running the above, open the app and toggle a light on and off. The command
 
 If more than one device is connected to ADB, add `-s <device>` after `adb` (see `adb devices`).
 
-Use the key exactly as printed: it's already in the hex format `mesh_key` expects.
+Use the key exactly as printed for `fastcon.import_mesh`. Import accepts any eight-hex key, including foreign keys outside the four-ASCII-digit space.
 
 ## Troubleshooting
 

@@ -4647,8 +4647,103 @@ static void test_confirmation_log_does_not_reveal_mesh_key()
         assert(line.find("31323334") == std::string::npos && "mesh key leaked in log");
 }
 
+static void test_saved_key_wins_over_new_config()
+{
+    test_preferences.clear();
+    DiscoveryRecord saved{};
+    saved.key = app_mesh_key(1234);
+    saved.configured_key = app_mesh_key(1234);
+    saved.runtime_override = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&saved));
+    TestController c;
+    c.set_mesh_key(app_mesh_key(5678));
+    c.set_preference_key(1);
+    c.setup();
+    assert(c.mesh_key_ == saved.key);
+}
+
+static void test_config_key_persistence()
+{
+    test_preferences.clear();
+    TestController first;
+    first.set_preference_key(1);
+    first.set_mesh_key(app_mesh_key(1234));
+    first.setup();
+    DiscoveryRecord saved{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&saved));
+    assert(saved.key == app_mesh_key(1234));
+    saved.key = {0xab, 0xcd, 0xef, 0xab};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&saved));
+    TestController reboot;
+    reboot.set_preference_key(1);
+    reboot.set_mesh_key(app_mesh_key(5678));
+    reboot.setup();
+    assert(reboot.mesh_key_ == saved.key);
+}
+
+static void test_key_space_runtime()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    const auto original = c.mesh_key_;
+    assert(!c.apply_mesh_key("abcdefab"));
+    assert(c.mesh_key_ == original);
+    assert(c.apply_mesh_key("31323334"));
+}
+
+static void test_import_foreign_key_warning()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    test_log_lines.clear();
+    assert(c.import_mesh("abcdefab", {1}, true));
+    assert((c.mesh_key_ == std::array<uint8_t, 4>{0xab,0xcd,0xef,0xab}));
+    DiscoveryRecord stored{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
+    assert(stored.key == c.mesh_key_);
+    assert(std::any_of(test_log_lines.begin(), test_log_lines.end(), [](const std::string &s) { return s.find("sweep-reclaimable") != std::string::npos; }));
+    test_log_lines.clear();
+    assert(c.import_mesh("31323334", {1}, true));
+    assert(std::none_of(test_log_lines.begin(), test_log_lines.end(), [](const std::string &s) { return s.find("sweep-reclaimable") != std::string::npos; }));
+}
+
+static void test_app_key_generation()
+{
+    test_preferences.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    FastconKeySensor sensor;
+    sensor.set_controller(&controller);
+    controller.set_key_sensor(&sensor);
+    pair_boot(controller, tracker);
+    // The deterministic native random_uint32 stub returns 0x12345678.
+    for (auto byte : controller.mesh_key_) assert(byte >= '0' && byte <= '9');
+    assert(sensor.state != "unknown" && sensor.state.size() == 8);
+    const auto key = controller.mesh_key_;
+    TestController reboot;
+    esp32_ble_tracker::ESP32BLETracker second_tracker;
+    FastconKeySensor reboot_sensor;
+    reboot_sensor.set_controller(&reboot);
+    reboot.set_key_sensor(&reboot_sensor);
+    pair_boot(reboot, second_tracker);
+    reboot_sensor.refresh();
+    assert(reboot.mesh_key_ == key && reboot_sensor.state == sensor.state);
+    DiscoveryRecord legacy{};
+    legacy.key = {0xab, 0xcd, 0xef, 0xab};
+    legacy.phase = DiscoveryPhase::RETAINED;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&legacy));
+    TestController old;
+    esp32_ble_tracker::ESP32BLETracker old_tracker;
+    pair_boot(old, old_tracker);
+    assert(old.mesh_key_ == legacy.key && !old.ready());
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_import_foreign_key_warning(); }
+    if (argc > 1 && std::string(argv[1]) == "saved-key-wins") { test_saved_key_wins_over_new_config(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "config-key-persistence") { test_config_key_persistence(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "key-space-runtime") { test_key_space_runtime(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "import-foreign-warning") { test_import_foreign_key_warning(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "app-key-generation") { test_app_key_generation(); return 0; }
     if (argc == 1) { test_revision_setup_log(); test_pair_timeout_diagnostic(); test_pair_multiple_diagnostic(); test_retry_diagnostic();
         test_pair_other_diagnostics("deadline"); test_pair_other_diagnostics("unconfirmed"); test_pair_other_diagnostics("radio");
         test_other_operation_diagnostic("clear"); test_other_operation_diagnostic("import"); test_other_operation_diagnostic("identify"); test_other_operation_diagnostic("identify_success"); }
@@ -5201,12 +5296,12 @@ int main(int argc, char **argv)
     assert(exhausted.mesh_key_ == app_mesh_key(1234));
     test_storage_ok = true;
 
-    // Flashing a new explicit key must win over an older runtime override.
+    // Persisted key wins when a later configuration supplies a different key.
     TestController reflashed;
     reflashed.set_mesh_key(app_mesh_key(5678));
     reflashed.set_preference_key(1);
     reflashed.setup();
-    assert(reflashed.mesh_key_ == app_mesh_key(5678));
+    assert(reflashed.mesh_key_ == app_mesh_key(1234));
 
     // A radio API failure must not discard a pending identity or its key.
     test_preferences.clear();

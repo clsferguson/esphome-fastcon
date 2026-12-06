@@ -37,15 +37,13 @@ def read_capture(path):
         if raw[:2] != b'\xf0\xff':
             raise ValueError(f'line {line_no}: expected F0 FF company prefix')
         raw = raw[2:]
-        if len(raw) == 24:
-            rf = de_whiten(raw)
-            if rf[:6] != MAGIC:
-                raise ValueError(f'line {line_no}: invalid RF prefix')
-            body = rf[6:22]
+        rf = de_whiten(raw) if len(raw) >= 12 else b''
+        if rf[:6] == MAGIC:
+            body = rf[6:-2]  # RF header and trailing CRC are not command data
         elif len(raw) == 16:
             body = raw
         else:
-            raise ValueError(f'line {line_no}: expected 24-byte RF or 16-byte body')
+            raise ValueError(f'line {line_no}: invalid RF tail or unwrapped body')
         h = bytes(body[i] ^ FACTORY[i] for i in range(4))
         typ = (h[0] >> 4) & 7
         if typ not in (3, 5):
@@ -61,7 +59,7 @@ def decode(frame, key):
 
 
 def status_valid(header, data, key):
-    return (header[0] == 0x30 and data[0] in (0x34, 0x74) and data[1] != 0
+    return (len(data) == 12 and header[0] == 0x30 and data[0] in (0x34, 0x74) and data[1] != 0
             and header[2] in (key[3], data[1]))
 
 
@@ -95,12 +93,19 @@ def main():
                         help='all type-5 frames are known to be direct controller transmissions')
     args = parser.parse_args()
     try:
-        candidates = sweep(read_capture(args.capture), args.controller_controls)
+        frames = read_capture(args.capture)
+        candidates = sweep(frames, args.controller_controls)
+        if args.controller_controls and not candidates:
+            print('Warning: controller-origin assertion not corroborated; retrying full sweep.', file=sys.stderr)
+            candidates = sweep(frames)
     except (OSError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
     if len(candidates) == 1:
-        print(candidates[0].hex().upper())
+        if any(((h[0] >> 4) & 7) == 3 for h, _ in frames):
+            print(candidates[0].hex().upper())
+        else:
+            print('PROVISIONAL — confirm via Identify: ' + candidates[0].hex().upper())
         return 0
     if not candidates:
         print('No candidate; check capture and key-space assumptions.', file=sys.stderr)

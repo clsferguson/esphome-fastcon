@@ -175,7 +175,7 @@ class DiscoveryConfigTest(unittest.TestCase):
 
     def test_explicit_key_does_not_enable_discovery(self):
         config = copy.deepcopy(BASE)
-        config["fastcon"]["mesh_key"] = "12345678"
+        config["fastcon"]["mesh_key"] = "31323334"
         self.validate(config, False, "discovery requires mesh_key: auto")
         del config["fastcon"]["discovery"]
         self.validate(config, False, "slot requires a controller with mesh_key: auto")

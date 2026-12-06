@@ -17,7 +17,7 @@ external_components:
       path: ../components
 
 fastcon:
-  mesh_key: "12345678"
+  mesh_key: "31323334"
 
 light:
   - platform: fastcon

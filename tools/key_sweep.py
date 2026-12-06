@@ -63,7 +63,7 @@ def status_valid(header, data, key):
             and header[2] in (key[3], data[1]))
 
 
-def sweep(frames, controller_controls=False):
+def sweep(frames):
     # A seq number cannot establish independence by itself, but repeated
     # advertisements and relays with the same type/sequence are not counted.
     if len({((h[0] >> 4) & 7, h[1]) for h, _ in frames}) < 2:
@@ -74,9 +74,6 @@ def sweep(frames, controller_controls=False):
         good = True
         for h, data in frames:
             typ = (h[0] >> 4) & 7
-            if controller_controls and typ == 5 and h[2] != key[3]:
-                good = False
-                break
             plain = decode((h, data), key)
             if plain is None or (typ == 3 and not status_valid(h, plain, key)):
                 good = False
@@ -90,17 +87,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path)
     parser.add_argument('--controller-controls', action='store_true',
-                        help='all type-5 frames are known to be direct controller transmissions')
+                        help='diagnose direct-controller header consistency; never filter candidates')
     args = parser.parse_args()
     try:
         frames = read_capture(args.capture)
-        candidates = sweep(frames, args.controller_controls)
-        if args.controller_controls and not candidates:
-            print('Warning: controller-origin assertion not corroborated; retrying full sweep.', file=sys.stderr)
-            candidates = sweep(frames)
+        candidates = sweep(frames)
     except (OSError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
+    if args.controller_controls:
+        safe_values = sorted({h[2] for h, _ in frames if ((h[0] >> 4) & 7) == 5})
+        shown = ', '.join(f'{v:02X}' for v in safe_values) or 'none'
+        print(f'Diagnostic only, not acceptance: type-5 header byte(s) {shown}; '
+              'candidates are never filtered.', file=sys.stderr)
     if len(candidates) == 1:
         if any(((h[0] >> 4) & 7) == 3 for h, _ in frames):
             print(candidates[0].hex().upper())

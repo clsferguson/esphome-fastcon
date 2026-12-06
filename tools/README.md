@@ -40,16 +40,15 @@ alone do not prove the key.
 In this repository the controller's `generate_command` places the fourth mesh
 key byte in the header, which is XORed with the factory key `5E367BC4`; it is
 therefore visible. Because a capture does not establish a frame's origin, the
-sweep does not assume all type-5 frames came directly from the controller. If
-**every type-5 frame** in the file is independently known to be a direct
-controller transmission, add `--controller-controls` to apply that prefilter.
-The default always sweeps all 10,000 keys; that is cheap enough that the flag is
-only a convenience. If the filtered set is empty, the tool warns that the origin
-assertion was not corroborated and automatically reports the full-sweep result.
-A nonempty filtered set does not itself prove the origin assertion was true.
-Never assert this for relayed or unknown-origin controls. The prefilter does not
-apply to heartbeat frames: the component also accepts a heartbeat whose header
-byte is the light ID rather than the fourth key byte.
+sweep does not assume any type-5 frame came directly from the controller. The
+full 10,000-key sweep is always the sole source of candidates. The optional
+`--controller-controls` flag is diagnostic only: it prints the observed type-5
+header byte values to stderr, not an acceptance decision. No candidate is ever
+removed based on them. A three-byte payload never uses the fourth key byte, and
+a light-ID safe byte or misattributed origin can make a plausible header-based
+filter exclude the true key even when that filter has nonempty results. The
+header diagnostic does not apply to heartbeat frames: the component also
+accepts a heartbeat whose header byte is the light ID rather than the fourth key byte.
 
 When a type-3 status is present, every candidate must decode it to the status
 layout accepted by the component: header, checksum, opcode, nonzero light ID,

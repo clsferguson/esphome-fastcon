@@ -21,7 +21,7 @@ DEPENDENCIES = ["esp32_ble"]
 def auto_load(config):
     # The pairing-state entities only exist in discovery (mesh_key: auto) builds;
     # loading their components gives the firmware the C++ headers and symbols.
-    if config.get(CONF_MESH_KEY) == "auto":
+    if config.get(CONF_MESH_KEY, "auto") == "auto":
         return ["button", "text_sensor"]
     return []
 
@@ -117,17 +117,24 @@ FastconClearPairingButton = fastcon_ns.class_(
 )
 
 
-def validate_action_key(value):
+def validate_import_key(value):
     if (not isinstance(value, str) or len(value) != 8
             or any(char not in "0123456789abcdefABCDEF" for char in value)):
         raise cv.Invalid("Runtime mesh key must be exactly eight hexadecimal characters")
     return value.lower()
 
 
+def validate_action_key(value):
+    value = validate_import_key(value)
+    if any(byte < 0x30 or byte > 0x39 for byte in bytes.fromhex(value)):
+        raise cv.Invalid("Mesh key must encode four ASCII digits")
+    return value
+
+
 def validate_mesh_key(value):
     if value == "auto":
         return value
-    return validate_hex_bytes(value)
+    return validate_action_key(validate_hex_bytes(value))
 
 
 def validate_queue_size(config):
@@ -197,7 +204,7 @@ CONFIG_SCHEMA = cv.All(
                 FastconController
             ),
             cv.GenerateID(esp32_ble.CONF_BLE_ID): cv.use_id(esp32_ble.ESP32BLE),
-            cv.Required(CONF_MESH_KEY): _sensitive(validate_mesh_key),
+            cv.Optional(CONF_MESH_KEY, default="auto"): _sensitive(validate_mesh_key),
             cv.Optional(CONF_DISCOVERY): DISCOVERY_SCHEMA,
             # Advertising TX power in dBm. Left at the Bluetooth stack's default unless set.
             cv.Optional(CONF_TX_POWER): cv.enum(TX_POWER_LEVELS, int=True),
@@ -232,6 +239,10 @@ async def to_code(config):
     ble = await cg.get_variable(config[esp32_ble.CONF_BLE_ID])
     esp32_ble.register_gap_event_handler(ble, var)
 
+    cg.add(var.set_preference_key(cg.RawExpression(
+        f'fnv1_hash("fastcon.discovery.{config[CONF_ID]}")'
+    )))
+
     if CONF_TX_POWER in config:
         cg.add(var.set_tx_power(config[CONF_TX_POWER]))
 
@@ -244,9 +255,6 @@ async def to_code(config):
             tracker, discovery[CONF_MAX_LIGHTS], discovery[CONF_SCAN_TIMEOUT_S],
             discovery[CONF_EXIT_ON_STATE]
         ))
-        cg.add(var.set_preference_key(cg.RawExpression(
-            f'fnv1_hash("fastcon.discovery.{config[CONF_ID]}")'
-        )))
         # Operational entities: pairing visibility and reset, discovery builds only.
         mac_sensor = cg.new_Pvariable(discovery[CONF_MAC_SENSOR])
         await cg.register_component(mac_sensor, {})
@@ -397,10 +405,6 @@ async def set_mesh_key_to_code(config, action_id, template_arg, args):
     await cg.register_parented(var, config[CONF_ID])
     key = await cg.templatable(config[CONF_MESH_KEY], args, cg.std_string)
     cg.add(var.set_key(key))
-    parent = await cg.get_variable(config[CONF_ID])
-    cg.add(parent.set_preference_key(cg.RawExpression(
-        f'fnv1_hash("fastcon.discovery.{config[CONF_ID]}")'
-    )))
     return var
 
 
@@ -460,7 +464,7 @@ def validate_import_ids(value):
     "fastcon.import_mesh", ImportMeshAction,
     cv.Schema({
         cv.GenerateID(): cv.use_id(FastconController),
-        cv.Required(CONF_MESH_KEY): cv.templatable(_sensitive(validate_action_key)),
+        cv.Required(CONF_MESH_KEY): cv.templatable(_sensitive(validate_import_key)),
         cv.Required("replace_existing"): cv.All(cv.boolean, cv.one_of(True)),
         cv.Optional("light_ids", default=[]): validate_import_ids,
     }), synchronous=True,

@@ -98,7 +98,7 @@ class KeySweepTest(unittest.TestCase):
         result = run(tmp_path, [bad_control, frames[1]], '--controller-controls')
         assert result.returncode == 0
         assert result.stdout.strip() == KEY.hex().upper()
-        assert 'not corroborated' in result.stderr.lower()
+        assert 'diagnostic only, not acceptance' in result.stderr.lower()
 
 
     def test_reviewer_short_rf_payloads(self):
@@ -118,7 +118,7 @@ class KeySweepTest(unittest.TestCase):
         flagged = run(self.tmp_path, frames, '--controller-controls')
         assert plain.returncode == 0 and plain.stdout.strip() == KEY.hex().upper()
         assert flagged.returncode == 0 and flagged.stdout == plain.stdout
-        assert 'not corroborated' in flagged.stderr.lower()
+        assert 'diagnostic only, not acceptance' in flagged.stderr.lower()
 
     def test_reviewer_statusless_singleton_is_provisional(self):
         raw = ['6d b6 43 68 93 1d dd 06 97 8c 8b 3b 97 fb 0f c8 45 9f cc 6d 50 f7 8f c5',
@@ -130,6 +130,21 @@ class KeySweepTest(unittest.TestCase):
         assert result.stdout.count(KEY.hex().upper()) == 1
         assert 'provisional' in result.stdout.lower()
         assert 'identify' in result.stdout.lower()
+
+    def test_nonempty_origin_filter_cannot_discard_true_key(self):
+        raw = ['6d b6 43 68 93 1d dd 1b 91 8f b1 1b 8f e3 83',
+               '6d b6 43 68 93 1d dd 1a 91 08 91 c2 32 f1 18',
+               '6d b6 43 68 93 1d dd 25 91 b3 ff 58 e4 e1 01',
+               '6d b6 43 68 93 1d dd 24 91 8c 10 a8 93 97 c3']
+        frames = [bytes.fromhex(x) for x in raw]
+        default = run(self.tmp_path, frames)
+        flagged = run(self.tmp_path, frames, '--controller-controls')
+        assert default.returncode != 0 and flagged.returncode != 0
+        assert len(default.stdout.splitlines()) == 10
+        assert KEY.hex().upper() in default.stdout.splitlines()
+        assert flagged.stdout == default.stdout
+        assert 'diagnostic' in flagged.stderr.lower()
+        assert 'not' in flagged.stderr.lower()
 
     def test_short_status_cannot_certify_candidate(self):
         # The component accepts status bodies only when all 16 bytes are present.

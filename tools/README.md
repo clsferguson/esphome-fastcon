@@ -2,16 +2,20 @@
 
 `python3 tools/key_sweep.py capture.txt` searches the 10,000 four-ASCII-digit
 keys. It reads a file only: no Bluetooth, network, transmit, or light operation.
-On a unique match stdout contains the uppercase eight-hex key once (for example,
-the synthetic key `31323334`); exit status is zero. An ambiguous capture prints
-all candidate keys, labels the ambiguity on stderr, and exits nonzero. No match,
+On a unique match **with a decodable type-3 status**, stdout contains the uppercase
+eight-hex key once (for example, the synthetic key `31323334`). A checksum-only
+singleton instead prints `PROVISIONAL — confirm via Identify: ` followed by the
+key once. Both exit zero: neither is cryptographic proof. An ambiguous capture prints
+all candidate keys as a set, labels the ambiguity on stderr, and exits nonzero. No match,
 invalid input, or insufficient evidence also exits nonzero.
 
 ## Capture format
 
 Provide one advertisement per line: space-separated hex bytes beginning with
-`F0 FF`, followed by either a 24-byte whitened RF tail or a 16-byte unwrapped
-heartbeat body. Sniffer lines containing `mfg(N):` are accepted as well as bare
+`F0 FF`, followed by a whitened RF tail of any supported command length or a
+16-byte unwrapped heartbeat body. The six-byte RF prefix and two-byte RF CRC
+are not part of the command body; checksum validation uses the actual data
+length between the header and CRC. Sniffer lines containing `mfg(N):` are accepted as well as bare
 hex lines. Blank lines and lines starting with `#` are ignored. Only keyed type-5
 control and type-3 status frames belong in this file; exclude factory WAKE,
 SET_KEY, unrelated devices and frames under other keys. Do not mix key epochs.
@@ -39,6 +43,10 @@ therefore visible. Because a capture does not establish a frame's origin, the
 sweep does not assume all type-5 frames came directly from the controller. If
 **every type-5 frame** in the file is independently known to be a direct
 controller transmission, add `--controller-controls` to apply that prefilter.
+The default always sweeps all 10,000 keys; that is cheap enough that the flag is
+only a convenience. If the filtered set is empty, the tool warns that the origin
+assertion was not corroborated and automatically reports the full-sweep result.
+A nonempty filtered set does not itself prove the origin assertion was true.
 Never assert this for relayed or unknown-origin controls. The prefilter does not
 apply to heartbeat frames: the component also accepts a heartbeat whose header
 byte is the light ID rather than the fourth key byte.

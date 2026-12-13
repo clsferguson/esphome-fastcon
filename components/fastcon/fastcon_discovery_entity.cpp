@@ -100,7 +100,8 @@ namespace esphome
                 return;
             const DiscoveryRecord &record = this->controller_->discovery_record();
             std::string state;
-            if (record.key_known != 0 || record.runtime_override == 2 || record.clear_notice())
+            if (record.key_known != 0 || record.runtime_override == 2 ||
+                (record.clear_notice() && record.bulbs[15].claimed == 0x61))
             {
                 char hex[9];
                 snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", record.key[0], record.key[1], record.key[2],

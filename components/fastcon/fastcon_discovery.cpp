@@ -714,6 +714,8 @@ namespace esphome
             this->pairing_active_ = true;
             this->pairing_confirmed_ = false;
             this->pairing_selection_save_failed_ = false;
+            this->pairing_auto_attempted_ = false;
+            this->pairing_first_candidate_at_ = 0;
             this->pairing_started_ = millis();
             this->pairing_round_ = 0;
             this->pairing_wakes_ = 0;
@@ -914,6 +916,8 @@ namespace esphome
                 DiscoveredBulb candidate{};
                 candidate.did = did;
                 candidate.mac = mac;
+                if (this->pairing_candidates_.empty())
+                    this->pairing_first_candidate_at_ = millis();
                 this->pairing_candidates_.push_back(candidate);
                 unsigned free_slots = 0;
                 for (uint8_t i = 0; i < this->max_lights_; i++)
@@ -1568,6 +1572,20 @@ namespace esphome
                     this->expire_pairing_();
                 else if (this->discovery_failed_)
                     this->end_pairing_("radio_error", true);
+                else if (!this->pairing_auto_attempted_ && !this->pairing_confirmed_ &&
+                         !this->pairing_selection_save_failed_ && this->pairing_target_ >= this->discovery_.count &&
+                         this->pairing_candidates_.size() == 1 &&
+                         now - this->pairing_first_candidate_at_ >= PAIRING_SINGLE_GRACE_MS)
+                {
+                    // The ordinary selector durably reserves the target before authorization.
+                    this->pairing_auto_attempted_ = true;
+                    this->select_pairing_candidate(1);
+                    if (!this->pairing_selection_save_failed_ && this->pairing_target_ < this->discovery_.count)
+                    {
+                        this->pairing_confirmed_ = true;
+                        this->report_pairing_("pairing", false);
+                    }
+                }
             }
             if (!this->discovery_radio_ready_)
             {

@@ -809,6 +809,42 @@ namespace esphome
                         return;
                     }
             }
+            // A full clear leaves no operational mesh key. Generate once at the
+            // start of the add session, before any bulb can be written, and persist
+            // it so every bulb in this session (and later sessions) shares it.
+            // Explicit set_mesh_key() always wins, including after a clear.
+            if (this->has_configured_key_ &&
+                std::all_of(this->discovery_.key.begin(), this->discovery_.key.end(), [](uint8_t b) { return b == 0; }))
+            {
+                this->discovery_.key = this->configured_key_;
+                this->discovery_.configured_key = this->configured_key_;
+                this->discovery_.key_known = 1;
+                this->discovery_.runtime_override = 1;
+                this->mesh_key_ = this->configured_key_;
+                if (!this->save_discovery_()) {
+                    this->discovery_failed_ = true;
+                    this->report_pairing_("storage_error", true);
+                    this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
+                    return;
+                }
+            }
+            if (!this->has_configured_key_ &&
+                std::all_of(this->discovery_.key.begin(), this->discovery_.key.end(), [](uint8_t b) { return b == 0; }))
+            {
+                uint32_t value = random_uint32() % 10000;
+                for (size_t i = 0; i < this->discovery_.key.size(); i++) {
+                    this->discovery_.key[i] = '0' + value % 10;
+                    value /= 10;
+                }
+                this->discovery_.runtime_override = 2;
+                this->mesh_key_ = this->discovery_.key;
+                if (!this->save_discovery_()) {
+                    this->discovery_failed_ = true;
+                    this->report_pairing_("storage_error", true);
+                    this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
+                    return;
+                }
+            }
             if (!this->begin_pairing_())
                 this->log_owner_terminal_("pair_next", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
         }

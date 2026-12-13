@@ -2799,10 +2799,11 @@ static void test_issue61_override()
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     assert(c.apply_mesh_key("31323334"));
     c.clear_pairing();
-    const auto key = c.mesh_key_;
-    assert((c.discovery_.phase == DiscoveryPhase::RETAINED && !c.discovery_.runtime_override && key == std::array<uint8_t, 4>{}));
+    assert((c.discovery_.phase == DiscoveryPhase::RETAINED && !c.discovery_.runtime_override && c.mesh_key_ == std::array<uint8_t, 4>{}));
     pair_tick(c,t,5000); assert(test_advertisements.empty());
     pair_next(c); assert(pair_state(c) == "searching");
+    const auto key = c.mesh_key_;
+    for (auto b : key) assert(b >= '0' && b <= '9');
     pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_candidates(c) == 1);
     select_pair_candidate(c,1); // A sole responder now needs explicit selection before confirmation.
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
@@ -4757,6 +4758,35 @@ static void test_import_foreign_key_warning()
     assert(std::none_of(test_log_lines.begin(), test_log_lines.end(), [](const std::string &s) { return s.find("sweep-reclaimable") != std::string::npos; }));
 }
 
+static void test_add_generates_shared_key_after_clear()
+{
+    test_preferences.clear();
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    pair_boot(c, t);
+    c.clear_pairing();
+    const std::array<uint8_t, 4> empty{};
+    assert(c.discovery_.key == empty);
+    pair_next(c);
+    for (uint8_t b : c.discovery_.key) assert(b >= '0' && b <= '9');
+    assert(c.mesh_key_ == c.discovery_.key);
+    const auto first_key = c.discovery_.key;
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker reboot_tracker;
+    pair_boot(reboot, reboot_tracker);
+    assert(reboot.mesh_key_ == first_key && reboot.discovery_.key == first_key);
+}
+
+static void test_add_preserves_manual_key_after_clear()
+{
+    test_preferences.clear();
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    c.set_mesh_key({0x31, 0x32, 0x33, 0x34});
+    pair_boot(c, t);
+    c.clear_pairing();
+    pair_next(c);
+    const std::array<uint8_t, 4> expected{{0x31, 0x32, 0x33, 0x34}};
+    assert(c.discovery_.key == expected && c.mesh_key_ == expected);
+}
+
 static void test_app_key_generation()
 {
     test_preferences.clear();
@@ -4790,6 +4820,9 @@ static void test_app_key_generation()
 
 int main(int argc, char **argv)
 {
+    if (argc == 1) { test_add_generates_shared_key_after_clear(); test_add_preserves_manual_key_after_clear(); }
+    if (argc > 1 && std::string(argv[1]) == "add-generates-key") { test_add_generates_shared_key_after_clear(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "add-manual-key") { test_add_preserves_manual_key_after_clear(); return 0; }
     if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_import_foreign_key_warning(); }
     if (argc > 1 && std::string(argv[1]) == "saved-key-wins") { test_saved_key_wins_over_new_config(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "config-key-persistence") { test_config_key_persistence(); return 0; }

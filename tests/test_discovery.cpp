@@ -2205,11 +2205,11 @@ static void test_discovery_entities_restore_clear_repair()
 
     // The press clears the record and pushes the new state without any polling.
     clear_button.press();
-    assert(controller.discovery_.count == 0 && controller.discovery_.key_known == 1 &&
+    assert(controller.discovery_.count == 0 && controller.discovery_.key_known == 0 &&
            controller.discovery_.phase == DiscoveryPhase::RETAINED);
     assert(slot.get_light_id() == 0); // slot unbound; heartbeat adoption no-ops
     assert(mac_sensor.state.empty());
-    assert(key_sensor.state == "31323334");
+    assert(key_sensor.state == "unknown");
 
     // The cleared record is visible in the file-backed preference store.
     {
@@ -2228,12 +2228,12 @@ static void test_discovery_entities_restore_clear_repair()
                 continue;
             cleared_record_found = true;
             // DiscoveryRecord: version@0 key@4 configured_key@8 candidate@12 phase@14 count@15 key_known@16
-            assert(payload[14] == static_cast<uint8_t>(DiscoveryPhase::RETAINED) && payload[15] == 0 && payload[16] == 1);
+            assert(payload[14] == static_cast<uint8_t>(DiscoveryPhase::RETAINED) && payload[15] == 0 && payload[16] == 0);
         }
         assert(in && cleared_record_found);
     }
 
-    // Pair explicitly under the retained key (full re-pair loop).
+    // Exercise the existing explicit re-pair loop after clear.
     const std::vector<uint8_t> factory{0x4e, 1, 2, 3, 0xe8, 0x70, 0x72, 0xf2, 0xe7, 0x70,
                                         0x2a, 0xa8, DEFAULT_ENCRYPT_KEY[0], DEFAULT_ENCRYPT_KEY[1],
                                         DEFAULT_ENCRYPT_KEY[2], DEFAULT_ENCRYPT_KEY[3]};
@@ -2263,7 +2263,7 @@ static void test_discovery_entities_restore_clear_repair()
     rmdir(dir.c_str());
 }
 
-static void test_clear_pairing_keeps_runtime_override_key()
+static void test_clear_pairing_wipes_runtime_override_key()
 {
     test_preferences.clear();
     test_advertisements.clear();
@@ -2283,7 +2283,6 @@ static void test_clear_pairing_keeps_runtime_override_key()
            controller.discovery_.key_known == 1);
 
     // A configured key becomes the runtime override.
-    const std::array<uint8_t, 4> configured{0x31, 0x32, 0x33, 0x34};
     assert(controller.apply_mesh_key("31323334"));
     assert(controller.discovery_.runtime_override == 1 && controller.discovery_.key_known == 1 &&
            controller.discovery_.phase == DiscoveryPhase::ENUMERATE);
@@ -2301,15 +2300,15 @@ static void test_clear_pairing_keeps_runtime_override_key()
     assert(mac_sensor.state.empty()); // apply_mesh_key already cleared the bulbs
     assert(key_sensor.state == "31323334");
 
-    // Clear keeps the configured key but does not re-enumerate.
+    // Clear wipes the key and does not re-enumerate.
     clear_button.press();
     assert(controller.discovery_.count == 0 && controller.discovery_.clear_notice());
-    assert(controller.discovery_.key == configured);
-    assert(controller.discovery_.key_known == 1 && controller.discovery_.runtime_override == 1);
+    assert((controller.discovery_.key == std::array<uint8_t, 4>{}));
+    assert(controller.discovery_.key_known == 0 && controller.discovery_.runtime_override == 0);
     assert(controller.discovery_.phase == DiscoveryPhase::RETAINED);
-    assert(controller.mesh_key_ == configured);
+    assert((controller.mesh_key_ == std::array<uint8_t, 4>{}));
     assert(mac_sensor.state.empty());
-    assert(key_sensor.state == "31323334"); // key unchanged: no state churn
+    assert(key_sensor.state == "unknown");
 
     // No automatic re-enumeration; explicit pair starts the next session.
     test_advertisements.clear();
@@ -2781,12 +2780,12 @@ static void pair_stable(const DiscoveryRecord &old, const TestController &c)
 }
 static void test_issue61_clear_generated()
 {
-    const auto old = pair_mesh(1);
+    pair_mesh(1);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     c.clear_pairing();
-    assert(sensor.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
-    assert(c.discovery_.key == old.key && c.mesh_key_ == old.key && "Clear must retain the generated key");
+    assert(sensor.state == "Assignments and key cleared; restore from backup");
+    assert((c.discovery_.key == std::array<uint8_t, 4>{} && c.mesh_key_ == std::array<uint8_t, 4>{}));
     assert(c.discovery_.phase == DiscoveryPhase::RETAINED && c.discovery_.count == 0);
     pair_tick(c, t, 5000);
     assert(test_advertisements.empty());
@@ -2799,9 +2798,9 @@ static void test_issue61_override()
     pair_mesh(1);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     assert(c.apply_mesh_key("31323334"));
-    const auto key = c.mesh_key_;
     c.clear_pairing();
-    assert(c.discovery_.phase == DiscoveryPhase::RETAINED && c.discovery_.runtime_override && c.mesh_key_ == key);
+    const auto key = c.mesh_key_;
+    assert((c.discovery_.phase == DiscoveryPhase::RETAINED && !c.discovery_.runtime_override && key == std::array<uint8_t, 4>{}));
     pair_tick(c,t,5000); assert(test_advertisements.empty());
     pair_next(c); assert(pair_state(c) == "searching");
     pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_candidates(c) == 1);
@@ -2843,9 +2842,9 @@ static void test_issue61_boot()
     TestController stopped; esp32_ble_tracker::ESP32BLETracker st;
     stopped.set_preference_key(1); stopped.set_discovery(&st,4,30,true); stopped.setup();
     pair_tick(stopped,st,35000); assert(test_advertisements.empty());
-    auto old=pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     c.clear_pairing(); TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
-    assert(reboot.mesh_key_ == old.key && reboot.discovery_.count == 0);
+    assert((reboot.mesh_key_ == std::array<uint8_t, 4>{} && reboot.discovery_.count == 0));
     pair_tick(reboot,rt,35000); assert(test_advertisements.empty());
 }
 static void test_issue61_stale_work()
@@ -4079,19 +4078,36 @@ static void review_pending_import()
     pair_next(c);
     assert(s.state == "Import listening; wait for it to finish");
 }
+static void test_full_clear_and_restore()
+{
+    pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    FastconKeySensor sensor; sensor.set_controller(&c); c.set_key_sensor(&sensor);
+    c.clear_pairing(); sensor.refresh();
+    assert((c.discovery_.key == std::array<uint8_t, 4>{}));
+    assert((c.discovery_.configured_key == std::array<uint8_t, 4>{}));
+    assert(c.discovery_.count == 0 && c.discovery_.key_known == 0 && c.discovery_.runtime_override == 0);
+    for (size_t i = 0; i < 15; ++i) assert(c.discovery_.bulbs[i].empty());
+    assert(sensor.state == "unknown");
+    TestController reboot; esp32_ble_tracker::ESP32BLETracker rt; pair_boot(reboot,rt);
+    assert((reboot.discovery_.key == std::array<uint8_t, 4>{}));
+    // Legacy non-ASCII keys are restored via import_mesh instead.
+    assert(reboot.apply_mesh_key("31323334"));
+    assert(reboot.discovery_.key == app_mesh_key(1234));
+}
+
 static void review_clear_persist(bool unknown)
 {
     pair_mesh(unknown ? 0 : 1); TestController c; esp32_ble_tracker::ESP32BLETracker t;
     FastconPairingSensor s; FastconKeySensor k; s.set_controller(&c); k.set_controller(&c);
     c.set_pairing_sensor(&s); c.set_key_sensor(&k); pair_boot(c,t);
     c.clear_pairing(); k.refresh();
-    assert(s.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
-    assert(k.state == "31323334");
+    assert(s.state == "Assignments and key cleared; restore from backup");
+    assert(k.state == "unknown");
     TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
     FastconPairingSensor rs; FastconKeySensor rk; rs.set_controller(&reboot); rk.set_controller(&reboot);
     reboot.set_pairing_sensor(&rs); reboot.set_key_sensor(&rk); pair_boot(reboot,rt); rk.refresh();
-    assert(rs.state == "Assignments cleared; key retained. Back up; restore with import_mesh");
-    assert(rk.state == "31323334");
+    assert(rs.state == "Assignments and key cleared; restore from backup");
+    assert(rk.state == "unknown");
     retry_pair(reboot); assert(rs.state == "no_pending");
     TestController again; esp32_ble_tracker::ESP32BLETracker at;
     FastconPairingSensor as; as.set_controller(&again); again.set_pairing_sensor(&as); pair_boot(again,at);
@@ -4987,6 +5003,7 @@ int main(int argc, char **argv)
         if (which == "pair-shared-mac") { test_pair_shared_mac(); return 0; }
         if (which == "pair-fourth") { test_pair_fourth(); return 0; }
         if (which == "pair-repeated") { test_pair_repeated(); return 0; }
+        if (which == "full-clear-restore") { test_full_clear_and_restore(); return 0; }
         if (which == "pair-full") { test_pair_full(); return 0; }
         if (which == "pair-lost") { test_pair_lost(); return 0; }
         if (which == "pair-reboot") { test_pair_reboot(); return 0; }
@@ -5014,7 +5031,8 @@ int main(int argc, char **argv)
         test_brmesh_advertisement_framing();
         test_short_and_group_on_bytes();
         test_discovery_entities_restore_clear_repair();
-        test_clear_pairing_keeps_runtime_override_key();
+        test_clear_pairing_wipes_runtime_override_key();
+        test_full_clear_and_restore();
     }
     if (argc > 1) {
         const std::string which(argv[1]);

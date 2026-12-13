@@ -506,8 +506,9 @@ namespace esphome
             // completed-clear warning on a later reboot. Keep failed dismissal
             // visible as a storage error rather than claiming it was durable.
             if (this->discovery_.clear_notice() &&
+                std::string(state) != "Assignments and key cleared; restore from backup" &&
                 std::string(state) != "Assignments cleared; key retained. Back up; restore with import_mesh" &&
-                std::string(state) != "Clearing assignments; back up key and mappings; use import_mesh")
+                std::string(state) != "Clearing assignments and key; restore from backup")
             {
                 auto candidate = this->discovery_;
                 candidate.dismiss_clear_notice();
@@ -1030,7 +1031,9 @@ namespace esphome
                     this->report_pairing_("pending_retry", true);
             this->mesh_key_ = this->discovery_.key;
             if (this->discovery_.clear_notice())
-                this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
+                this->report_pairing_(this->discovery_.bulbs[15].claimed == 0x61 ?
+                    "Assignments cleared; key retained. Back up; restore with import_mesh" :
+                    "Assignments and key cleared; restore from backup", true);
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 this->restored_pending_[i] = this->discovery_.bulbs[i].pending();
             this->bind_slots_();
@@ -1044,12 +1047,12 @@ namespace esphome
                 this->pairing_sensor_->refresh();
         }
 
-        // Forget assignments locally without changing the shared key or starting radio work.
+        // Forget the saved key and assignments locally without starting radio work.
         // In-flight advertisements still require their normal stop handshake.
         void FastconController::clear_pairing()
         {
             const uint32_t clear_started = millis();
-            this->report_pairing_("Clearing assignments; back up key and mappings; use import_mesh", true);
+            this->report_pairing_("Clearing assignments and key; restore from backup", true);
             if (this->import_listening_)
                 this->log_owner_terminal_("import", "cleared", this->owner_session_started_);
             if (this->identify_active_) {
@@ -1064,12 +1067,11 @@ namespace esphome
             if (this->pairing_active_)
                 this->end_pairing_("cancelled_pending", true);
             this->pairing_candidates_.clear();
-            // Retain the key, its provenance, and configured-key association.
+            // Reset the v1 record while retaining only an inactive clear notice.
+            this->discovery_ = {};
             this->discovery_.phase = DiscoveryPhase::RETAINED;
-            this->discovery_.bulbs = {};
-            this->discovery_.count = 0;
             this->discovery_.candidate = 10000;
-            this->discovery_.bulbs[15].claimed = 0x61; // inactive clear notice, outside count
+            this->discovery_.bulbs[15].claimed = 0x62; // inactive clear notice, outside count
             this->enumeration_seen_ = {};
             this->enumeration_macs_ = {};
             this->factory_seen_ = {};
@@ -1104,7 +1106,7 @@ namespace esphome
                 if (!this->save_pairing_attempts_())
                     this->report_pairing_("storage_error", true);
                 else
-                    this->report_pairing_("Assignments cleared; key retained. Back up; restore with import_mesh", true);
+                    this->report_pairing_("Assignments and key cleared; restore from backup", true);
             }
             this->log_owner_terminal_("clear", this->pairing_state_ == "storage_error" ? "storage_error" : "success", clear_started);
         }

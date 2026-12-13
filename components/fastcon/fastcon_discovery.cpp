@@ -790,13 +790,25 @@ namespace esphome
                 this->log_owner_terminal_("pair_next", this->tracker_ == nullptr ? "rejected:unavailable" : "rejected:busy", millis());
                 return;
             }
+            uint8_t pending_index = 255;
             for (uint8_t i = 0; i < this->discovery_.count; i++)
                 if (this->discovery_.bulbs[i].pending())
                 {
-                    this->report_pairing_("pending_retry", true);
-                    this->log_owner_terminal_("pair_next", "rejected:pending_retry", millis());
+                    pending_index = i;
+                    break;
+                }
+            if (pending_index != 255)
+            {
+                if (!this->begin_pairing_()) {
+                    this->log_owner_terminal_("pair_next", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
                     return;
                 }
+                this->pairing_operation_ = "retry";
+                this->pairing_target_ = pending_index;
+                this->pairing_confirmed_ = true;
+                this->report_pairing_("retrying", false);
+                return;
+            }
             // Imported slot maps retain their existing full-capacity interlock.
             // Pairing-created maps may still list an excess factory responder.
             if (this->free_bulb_index_() == 255 || this->allocate_light_id_() == 0)

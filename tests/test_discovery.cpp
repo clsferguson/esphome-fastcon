@@ -3407,7 +3407,8 @@ static void test_pair_lost()
     assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
     assert(saved.count == 4 && saved.key == old.key && saved.bulbs[3].did[0] == 4 && saved.bulbs[3].light_id == 4 && !saved.bulbs[3].claimed);
     test_log_info_lines.clear();
-    retry_pair(c); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > n);
+    pair_next(c); assert(pair_state(c) == "retrying");
+    pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > n);
     pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
     assert_full_diagnostic_line("retry", "success", {{"did", "060504030204"}, {"slot", "4"}});
     pair_stable(old,c);
@@ -3505,9 +3506,8 @@ static void test_pair_pending_dedup()
 {
     const auto old = pair_mesh(3,true);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
-    pair_next(c); assert(pair_state(c) == "pending_retry");
-    pair_tick(c,t,2000,{pair_identity(4)}); assert(pair_writes() == 0);
-    retry_pair(c); pair_tick(c,t,3000,{pair_identity(4),pair_identity(4)});
+    retry_pair(c); assert(pair_state(c) == "retrying");
+    pair_tick(c,t,3000,{pair_identity(4),pair_identity(4)});
     assert(c.discovery_.count == 4 && pair_writes() > 0); pair_stable(old,c);
 }
 
@@ -4507,11 +4507,9 @@ static void test_pair_pending_rejection()
 {
     pair_mesh(3, true); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     test_log_info_lines.clear(); pair_next(c);
-    assert_full_diagnostic_line("pair_next", "rejected:pending_retry", {{"candidates", "0"}, {"did", "none"}, {"slot", "none"}, {"wakes", "0"}, {"writes", "0"}, {"recorded", "0"}});
-    bool found = false;
+    assert(pair_state(c) == "retrying");
     for (const auto &line : test_log_info_lines)
-        if (line.find("pairing: op=pair_next ") != std::string::npos && line.find("reason=rejected:pending_retry") != std::string::npos) found = true;
-    assert(found && "pending pairing rejection diagnostic missing");
+        assert(line.find("reason=rejected:pending_retry") == std::string::npos);
 }
 
 static void test_pair_retry_radio_rejection(const std::string &op)

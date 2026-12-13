@@ -204,6 +204,8 @@ namespace esphome
             uint8_t free_bulb_index_() const;
             // Deadline is independent of BLE availability; attempts never renew it.
             static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
+            // Wait for other responders before automatically claiming a singleton.
+            static constexpr uint32_t PAIRING_SINGLE_GRACE_MS = 5000;
             static constexpr uint8_t PAIRING_MAX_WAKES = 12;
             static constexpr uint8_t PAIRING_MAX_WRITES = 3;
             ESPPreferenceObject pairing_attempts_preference_;
@@ -219,6 +221,8 @@ namespace esphome
             const char *pairing_operation_{"pair_next"};
             bool pairing_confirmed_{false};
             bool pairing_selection_save_failed_{false}; // never confirm a stale target after a failed save
+            bool pairing_auto_attempted_{false};
+            uint32_t pairing_first_candidate_at_{0};
             bool pairing_factory_seen_{false};
             uint8_t pairing_target_{255};
             uint8_t pairing_round_{0};

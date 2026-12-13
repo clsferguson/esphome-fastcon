@@ -2892,14 +2892,50 @@ static void test_pair_quiet_boot()
 }
 // Issue 62: each distinct factory DID must remain selectable even when all
 // frames come from the same scanner address and duplicates are interleaved.
+static void test_issue70_single_auto_claim()
+{
+    const auto saved_key = pair_mesh(0).key;
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    pair_next(c);
+    pair_tick(c, t, 4000, {pair_identity(4)});
+    assert(pair_writes() == 0 && c.discovery_.count == 0);
+    pair_tick(c, t, 2500, {pair_identity(4)});
+    DiscoveryRecord persisted{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&persisted));
+    assert(persisted.count == 1 && persisted.bulbs[0].pending() && persisted.bulbs[0].did[0] == 4 && persisted.key == saved_key);
+    pair_tick(c, t, 5500, {pair_identity(4)});
+    assert(pair_writes() > 0 && c.discovery_.count == 1 && !c.discovery_.bulbs[0].claimed);
+    pair_tick(c, t, 4000, {heartbeat(saved_key, persisted.bulbs[0].light_id)});
+    assert(c.discovery_.bulbs[0].claimed && pair_state(c) == "success");
+}
+
+static void test_issue70_grace_and_storage()
+{
+    pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    pair_next(c); pair_tick(c,t,3500,{pair_identity(4)});
+    pair_tick(c,t,6000,{pair_identity(4),pair_identity(5)});
+    assert(pair_candidates(c) == 2 && c.discovery_.count == 0 && pair_writes() == 0);
+    pair_next(c);
+    assert(pair_state(c) == "Select a listed DID, then press Pair");
+    select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
+    assert(pair_writes() > 0 && c.discovery_.bulbs[0].did[0] == 5);
+
+    pair_mesh(0); TestController d; esp32_ble_tracker::ESP32BLETracker dt; pair_boot(d,dt);
+    pair_next(d); pair_tick(d,dt,2000,{pair_identity(4)});
+    test_sync_fail_after = 0;
+    pair_tick(d,dt,8000,{pair_identity(4)});
+    test_sync_fail_after = -1;
+    assert(pair_state(d) == "storage_error" && pair_writes() == 0 && d.discovery_.count == 0);
+}
+
 static void test_review_single_unselected()
 {
     pair_mesh(0); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
-    pair_next(c); pair_tick(c,t,2000,{pair_identity(4)});
-    pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
+    pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
+    pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == 0 && c.discovery_.count == 0);
-    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204");
+    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204 060504030205");
     select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     assert(pair_writes() > 0);
     for (const auto &ad : test_advertisements) {
@@ -3132,7 +3168,7 @@ static void test_issue62_timeout_without_selection()
     pair_mesh(0);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
-    pair_next(c); pair_tick(c,t,35000,{pair_identity(4)});
+    pair_next(c); pair_tick(c,t,26000); pair_tick(c,t,9000,{pair_identity(4)});
     assert(c.discovery_.count == 0 && "expiry without selection must not reserve a target");
     assert(pair_writes() == 0);
     assert(sensor.state == "Window expired; press Pair and power-cycle bulbs, then select a DID reason=missed_deadline");
@@ -3276,7 +3312,7 @@ static void test_issue63_no_eligible_terminal()
     assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled; press Pair and power-cycle bulbs reason=no_eligible_reply");
     pair_mesh(0);
     TestController d; esp32_ble_tracker::ESP32BLETracker dt; pair_boot(d,dt);
-    pair_next(d); pair_tick(d,dt,35000,{pair_identity(4)});
+    pair_next(d); pair_tick(d,dt,26000); pair_tick(d,dt,9000,{pair_identity(4)});
     assert(pair_state(d) == "Window expired; press Pair and power-cycle bulbs, then select a DID");
     pair_mesh(0);
     TestController e; esp32_ble_tracker::ESP32BLETracker et; pair_boot(e,et);
@@ -3388,7 +3424,7 @@ static void test_pair_timeout()
 {
     const auto old = pair_mesh(3);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
-    pair_next(c); pair_tick(c,t,35000,{pair_identity(4)});
+    pair_next(c); pair_tick(c,t,26000); pair_tick(c,t,9000,{pair_identity(4)});
     assert(pair_state(c) == "Window expired; press Pair and power-cycle bulbs, then select a DID" && c.warning && c.ready() && pair_writes() == 0);
     assert(c.discovery_.count == 3); pair_stable(old,c);
     pair_stage(c,t); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > 0);
@@ -4327,7 +4363,7 @@ static void test_pair_other_diagnostics(const std::string &scenario)
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
     test_log_lines.clear(); test_log_info_lines.clear();
     if (scenario == "deadline") {
-        pair_next(c); pair_tick(c, t, 30100, {pair_identity(4)});
+        pair_next(c); pair_tick(c, t, 26000); pair_tick(c, t, 4100, {pair_identity(4)});
     } else if (scenario == "unconfirmed") {
         pair_stage(c, t); pair_tick(c, t, 30100, {pair_identity(4)});
         assert(pair_writes() > 0);
@@ -4916,6 +4952,7 @@ int main(int argc, char **argv)
         test_pair_disabled_wrap();
         test_pair_pending_dedup();
         test_pair_quiet_boot();
+        test_issue70_single_auto_claim(); test_issue70_grace_and_storage();
         test_review_single_unselected();
         test_review_stale_index();
         test_review_stale_index_reboot();
@@ -4977,6 +5014,7 @@ int main(int argc, char **argv)
         if (which == "pair-disabled-wrap") { test_pair_disabled_wrap(); return 0; }
         if (which == "pair-pending-dedup") { test_pair_pending_dedup(); return 0; }
         if (which == "pair-quiet-boot") { test_pair_quiet_boot(); return 0; }
+        if (which == "issue70-single-auto-claim") { test_issue70_single_auto_claim(); return 0; }
         if (which == "review-single-unselected") { test_review_single_unselected(); return 0; }
         if (which == "review-stale-index") { test_review_stale_index(); return 0; }
         if (which == "review-stale-index-reboot") { test_review_stale_index_reboot(); return 0; }

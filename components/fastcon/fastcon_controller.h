@@ -53,9 +53,10 @@ namespace esphome
             void pair_next_bulb();
             void select_pairing_candidate(int32_t index);
             void retry_pending();
+            void identify_pending(bool confirm_visible);
             bool confirm_manual_bulb(uint8_t light_id);
             bool import_mesh(const std::string &key, const std::vector<uint8_t> &light_ids, bool replace_existing);
-            bool identify_light(uint8_t light_id, bool confirm_visible = false);
+            bool identify_light(uint8_t light_id, bool confirm_visible = false, uint8_t brightness = 127);
             const std::string &pairing_state() const { return pairing_state_; }
             uint32_t pairing_elapsed_seconds() const { return pairing_elapsed_seconds_; }
             uint8_t pairing_wakes_scheduled() const { return pairing_wakes_; }
@@ -195,13 +196,13 @@ namespace esphome
             const char *revision_{FASTCON_REVISION};
             uint32_t preference_key_{0};
             ESPPreferenceObject preference_;
-            bool discovery_loaded_{false};
             DiscoveryRecord discovery_{};
             void setup_preferences_();
             bool save_discovery_();
 #ifdef USE_FASTCON_DISCOVERY
             bool save_owner_discovery_(const DiscoveryRecord &candidate);
             uint8_t free_bulb_index_() const;
+            uint8_t first_pending_index_() const;
             // Deadline is independent of BLE availability; attempts never renew it.
             static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
             // Wait for other responders before automatically claiming a singleton.

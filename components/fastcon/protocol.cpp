@@ -79,6 +79,21 @@ namespace esphome
             return true;
         }
 
+        // AdysTech AddLightCallback: check the post-write identity separately
+        // from status. Only match our existing assignment, never learn a key here.
+        bool matches_keyed_identity(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key,
+                                    uint8_t expected_id)
+        {
+            const size_t offset = frame.size() == 18 && frame[0] == 0xf0 && frame[1] == 0xff ? 2 : 0;
+            if (frame.size() != offset + 16 || expected_id == 0 || key == DEFAULT_ENCRYPT_KEY)
+                return false;
+            // Require the non-forwarded identity header. SET_KEY, CONTROL and
+            // RF-wrapped relays must never be interpreted as identity responses.
+            return (frame[offset] ^ DEFAULT_ENCRYPT_KEY[0]) == 0x10 &&
+                   std::equal(key.begin(), key.end(), frame.begin() + offset + 12) &&
+                   (frame[offset + 5] ^ key[1]) == expected_id;
+        }
+
         // Whitening starts 15 bytes before the advertised tail. It is an XOR
         // keystream, so applying it again with the same seed reverses it.
         static bool heartbeat_body(const std::vector<uint8_t> &frame, std::vector<uint8_t> &body)

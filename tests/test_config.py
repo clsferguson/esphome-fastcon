@@ -29,6 +29,34 @@ class DiscoveryConfigTest(unittest.TestCase):
         if message:
             self.assertIn(message, output)
 
+    def test_builtin_pairing_buttons(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config = copy.deepcopy(BASE)
+                config.pop("button")
+                if legacy:
+                    config["button"] = [{
+                        "platform": "template", "name": "Add light",
+                        "entity_category": "config", "on_press": ["fastcon.pair_next_bulb"],
+                    }]
+                config["esphome"]["build_path"] = str(root / "build")
+                path = root / "test.yaml"
+                path.write_text(yaml.safe_dump(config))
+                result = subprocess.run(
+                    [os.environ.get("ESPHOME", "esphome"), "compile", "--only-generate", str(path)],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / "build/src/main.cpp").read_text()
+                for name in ("Add light", "Identify pending light (turns on)",
+                             "Confirm visible light", "Clear Pairing"):
+                    registrations = [line for line in source.splitlines()
+                                     if "App.register_button(" in line and f'"{name}"' in line]
+                    self.assertEqual(len(registrations), 1, registrations)
+                    self.assertIn("category:config", registrations[0])
+                self.assertEqual("fastcon::FastconAddLightButton" in source, not legacy)
+
     def test_codegen_stamps_component_checkout_revision(self):
         config = copy.deepcopy(BASE)
         revision = subprocess.check_output(

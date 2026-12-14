@@ -19,6 +19,8 @@ namespace esphome
         // Heartbeat and state decoders also accept the 24-byte whitened on-air RF tail.
         std::array<uint8_t, 4> app_mesh_key(uint16_t candidate);
         bool decode_factory_identity(const std::vector<uint8_t> &frame, std::array<uint8_t, 6> &did);
+        bool matches_keyed_identity(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key,
+                                    uint8_t expected_id);
         bool decode_heartbeat(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key, uint8_t &light_id);
         bool decode_heartbeat_state(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key,
                                     uint8_t &light_id, uint8_t &state);

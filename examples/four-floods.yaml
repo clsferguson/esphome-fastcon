@@ -1,0 +1,131 @@
+# Standalone ESPHome configuration for four FastCon floods.
+# Copy to your ESPHome config directory. Use your board and local secrets.
+esphome:
+  name: fastcon-floods
+  friendly_name: FastCon Floods
+
+esp32:
+  board: nodemcu-32s
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  actions:
+    # Only needed when more than one factory identity appears.
+    - action: fastcon_select_candidate
+      variables:
+        index: int
+      then:
+        - fastcon.select_pairing_candidate:
+            index: !lambda 'return index;'
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+external_components:
+  - source: github://clsferguson/esphome-fastcon@main
+    refresh: always
+
+esp32_ble_server:
+esp32_ble_tracker:
+  scan_parameters:
+    continuous: false
+    active: false
+    duration: 1s
+    interval: 50ms
+    window: 25ms
+
+fastcon:
+  mesh_key: auto
+  adv_duration: 100
+  repeat_count: 2
+  discovery:
+    max_lights: 4
+
+# Add light, Identify pending light, Confirm visible light and Clear Pairing
+# are supplied by the component. Use Add light for one flood at a time.
+light:
+  - platform: fastcon
+    id: flood_1
+    name: Flood 1
+    slot: 1
+    default_transition_length: 0s
+
+  - platform: fastcon
+    id: flood_2
+    name: Flood 2
+    slot: 2
+    default_transition_length: 0s
+
+  - platform: fastcon
+    id: flood_3
+    name: Flood 3
+    slot: 3
+    default_transition_length: 0s
+
+  - platform: fastcon
+    id: flood_4
+    name: Flood 4
+    slot: 4
+    default_transition_length: 0s
+
+  - platform: fastcon
+    id: pair_a
+    name: Floods 1 and 2
+    group_id: 1
+    members: [flood_1, flood_2]
+    default_transition_length: 0s
+    effects:
+      - fastcon_scene:
+          name: Red then Green
+          mode: flash
+          speed: 50
+          steps: [red, green]
+
+  - platform: fastcon
+    id: pair_b
+    name: Floods 3 and 4
+    group_id: 2
+    members: [flood_3, flood_4]
+    default_transition_length: 0s
+    effects:
+      - fastcon_scene:
+          name: Green then Red
+          mode: flash
+          speed: 50
+          steps: [green, red]
+
+button:
+  # Wait for all four Linked sensors to turn on before writing membership.
+  - platform: template
+    name: Assign bulbs to their groups
+    entity_category: config
+    on_press:
+      - fastcon.assign_members: pair_a
+      - fastcon.assign_members: pair_b
+
+  - platform: template
+    name: Start alternating floods
+    on_press:
+      - light.turn_on:
+          id: pair_a
+          effect: Red then Green
+      - light.turn_on:
+          id: pair_b
+          effect: Green then Red
+
+  - platform: template
+    name: Stop and turn off floods
+    on_press:
+      - light.turn_off: pair_a
+      - light.turn_off: pair_b

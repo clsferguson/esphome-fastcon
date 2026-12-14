@@ -123,6 +123,12 @@ namespace esphome
                 this->controller_->pair_next_bulb();
         }
 
+        void FastconKeySweepButton::press_action()
+        {
+            if (this->controller_ != nullptr)
+                this->controller_->start_key_sweep();
+        }
+
         void FastconIdentifyPendingButton::press_action()
         {
             if (this->controller_ != nullptr)

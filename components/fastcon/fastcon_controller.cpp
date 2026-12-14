@@ -43,6 +43,8 @@ namespace esphome
                 if (!decode_heartbeat_state(manufacturer.data, this->mesh_key_, id, state))
                     continue;
                 handled = true;
+                if (this->key_sweep_active_)
+                    this->key_sweep_heartbeat_ = true;
                 for (auto *light : this->lights_)
                     if (light->get_light_id() == id)
                         light->adopt_radio_state(state);
@@ -399,6 +401,8 @@ namespace esphome
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
                 return;
             const uint32_t now = millis();
+            if (this->key_sweep_active_)
+                this->key_sweep_loop_(now);
             // A synchronous start rejection leaves no advertising to stop. Bound
             // its raw-set wait here, even while discovery is using the scanner.
             if (this->adv_state_ == AdvertiseState::IDLE && this->active_command_pending_ &&
@@ -412,7 +416,7 @@ namespace esphome
                 this->finish_active_command_();
             }
 #ifdef USE_FASTCON_DISCOVERY
-            if (this->tracker_ != nullptr)
+            if (this->tracker_ != nullptr && !this->key_sweep_active_)
             {
                 if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())
                     return;
@@ -923,6 +927,158 @@ namespace esphome
             {
                 ESP_LOGW(TAG, "assign_members: no group lights with members to assign");
             }
+        }
+
+        // ---- Manual 10,000-key sweep (#78) ----
+        // Recovers paired lights that no longer advertise a factory identity. Each
+        // candidate app key is held in mesh_key_ so the normal heartbeat decoders
+        // confirm it; an all-bulbs ON probe (plus a group-0 WAKE every fourth key)
+        // wakes any matching bulb. Progress checkpoints every 50 keys.
+        bool FastconController::start_key_sweep()
+        {
+            if (this->key_sweep_active_)
+                return true;
+#ifdef USE_FASTCON_DISCOVERY
+            if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
+            {
+                ESP_LOGW(TAG, "Key sweep busy: finish pairing, identify, or import first");
+                return false;
+            }
+#endif
+            this->key_sweep_saved_key_ = this->mesh_key_;
+            // Resume from the persisted checkpoint; a completed or exhausted run restarts at 0.
+            this->key_sweep_candidate_ = this->discovery_.candidate < 10000 ? this->discovery_.candidate : 0;
+            this->key_sweep_wake_sent_ = false;
+            this->key_sweep_wake_round_ = false;
+            this->key_sweep_heartbeat_ = false;
+            this->key_sweep_sequence_ = 1;
+            this->key_sweep_phase_ = KeySweepPhase::SEND;
+            this->key_sweep_active_ = true;
+            ESP_LOGI(TAG, "Key sweep started: one all-bulbs ON probe per key, progress %u/10000",
+                     (unsigned) this->key_sweep_candidate_);
+            return true;
+        }
+
+        void FastconController::stop_key_sweep()
+        {
+            if (!this->key_sweep_active_)
+                return;
+            this->key_sweep_restore_key_();
+            this->key_sweep_active_ = false;
+            this->clear_queue_for_key_change_();
+            ESP_LOGI(TAG, "Key sweep stopped at candidate %u", (unsigned) this->key_sweep_candidate_);
+        }
+
+        void FastconController::queue_sweep_(uint32_t target, const std::vector<uint8_t> &data)
+        {
+            // One advertisement per round, independent of repeat_count; no ready() gate
+            // so the sweep also drives explicit-key controllers.
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return;
+            std::lock_guard<std::mutex> lock(this->queue_mutex_);
+            this->queue_.push_back(Command{target, data, 1, {}, ++this->next_generation_});
+        }
+
+        void FastconController::key_sweep_loop_(uint32_t now)
+        {
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return;
+            switch (this->key_sweep_phase_)
+            {
+            case KeySweepPhase::SEND:
+            {
+                if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                    return;
+                this->key_sweep_heartbeat_ = false;
+                // Hold the candidate key so the heartbeat decoders confirm a match.
+                this->mesh_key_ = app_mesh_key(this->key_sweep_candidate_);
+                this->key_sweep_wake_round_ =
+                    (this->key_sweep_candidate_ % 4 == 0) && !this->key_sweep_wake_sent_;
+                if (this->key_sweep_wake_round_)
+                {
+                    this->key_sweep_wake_sent_ = true;
+                    this->queue_sweep_(DISCOVERY_QUEUE_KEY,
+                        encode_discovery_command(0, this->key_sweep_sequence_,
+                                                std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff));
+                }
+                else
+                {
+                    const auto key = app_mesh_key(this->key_sweep_candidate_);
+                    this->queue_sweep_(DISCOVERY_QUEUE_KEY,
+                        encode_discovery_command(5, this->key_sweep_sequence_,
+                                                std::vector<uint8_t>({0x43, 0x2a, 0xa8, 0, 0xff}), key, key[3]));
+                }
+                if (++this->key_sweep_sequence_ == 255)
+                    this->key_sweep_sequence_ = 1;
+                this->key_sweep_phase_ = KeySweepPhase::LISTEN;
+                this->key_sweep_round_at_ = now;
+                break;
+            }
+            case KeySweepPhase::LISTEN:
+            {
+                if (this->key_sweep_heartbeat_)
+                {
+                    this->key_sweep_adopt_();
+                    return;
+                }
+                // Advance only once the probe has finished broadcasting.
+                if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                    return;
+                if (now - this->key_sweep_round_at_ < KEY_SWEEP_LISTEN_MS)
+                    return;
+                if (!this->key_sweep_wake_round_)
+                {
+                    this->key_sweep_candidate_++;
+                    this->key_sweep_wake_sent_ = false;
+                    if (this->key_sweep_candidate_ % 50 == 0)
+                    {
+                        this->discovery_.candidate = this->key_sweep_candidate_;
+                        if (!this->save_discovery_())
+                            ESP_LOGW(TAG, "Key sweep checkpoint save failed");
+                    }
+                    if (this->key_sweep_candidate_ % 500 == 0)
+                        ESP_LOGI(TAG, "App-key sweep progress: %u/10000", (unsigned) this->key_sweep_candidate_);
+                    if (this->key_sweep_candidate_ == 10000)
+                    {
+                        this->key_sweep_finish_not_found_();
+                        return;
+                    }
+                }
+                this->key_sweep_phase_ = KeySweepPhase::SEND;
+                break;
+            }
+            }
+        }
+
+        void FastconController::key_sweep_adopt_()
+        {
+            // mesh_key_ already holds the recovered candidate key.
+            this->discovery_.key = this->mesh_key_;
+            this->discovery_.key_known = 1;
+            this->discovery_.runtime_override = 1;
+            this->discovery_.configured_key = this->configured_key_;
+            this->discovery_.candidate = 0;
+            if (!this->save_discovery_())
+                ESP_LOGW(TAG, "Key sweep recovered a key but could not save it");
+            this->key_sweep_active_ = false;
+            this->clear_queue_for_key_change_();
+            ESP_LOGI(TAG, "Key sweep recovered the mesh key after %u candidates",
+                     (unsigned) this->key_sweep_candidate_);
+        }
+
+        void FastconController::key_sweep_finish_not_found_()
+        {
+            this->key_sweep_restore_key_();
+            this->discovery_.candidate = 0;
+            if (!this->save_discovery_())
+                ESP_LOGW(TAG, "Key sweep checkpoint reset save failed");
+            this->key_sweep_active_ = false;
+            ESP_LOGW(TAG, "Key sweep exhausted all 10000 keys without a response");
+        }
+
+        void FastconController::key_sweep_restore_key_()
+        {
+            this->mesh_key_ = this->key_sweep_saved_key_;
         }
     } // namespace fastcon
 } // namespace esphome

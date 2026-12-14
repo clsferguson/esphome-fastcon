@@ -91,6 +91,9 @@ SetGroupAction = fastcon_ns.class_(
 SetMeshKeyAction = fastcon_ns.class_(
     "SetMeshKeyAction", automation.Action, cg.Parented.template(FastconController)
 )
+KeySweepAction = fastcon_ns.class_(
+    "KeySweepAction", automation.Action, cg.Parented.template(FastconController)
+)
 AssignMembersAction = fastcon_ns.class_(
     "AssignMembersAction", automation.Action, cg.Parented.template(FastconController)
 )
@@ -117,10 +120,12 @@ CONF_ADD_LIGHT = "add_light"
 CONF_CLEAR_PAIRING = "clear_pairing"
 CONF_IDENTIFY_PENDING = "identify_pending"
 CONF_CONFIRM_PENDING = "confirm_pending"
+CONF_KEY_SWEEP = "key_sweep"
 
 # Each entry provides the entity ID key, C++ type, display name and icon.
 DISCOVERY_BUTTONS = (
     (CONF_ADD_LIGHT, "FastconAddLightButton", "Add light", "mdi:lightbulb-plus"),
+    (CONF_KEY_SWEEP, "FastconKeySweepButton", "Key Sweep", "mdi:magnify"),
     (CONF_IDENTIFY_PENDING, "FastconIdentifyPendingButton", "Identify pending light (turns on)", "mdi:lightbulb-on"),
     (CONF_CONFIRM_PENDING, "FastconConfirmPendingButton", "Confirm visible light", "mdi:check"),
     (CONF_CLEAR_PAIRING, "FastconClearPairingButton", "Clear Pairing", "mdi:link-off"),
@@ -464,6 +469,19 @@ async def retry_pending_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
     return var
+
+
+@automation.register_action(
+    "fastcon.key_sweep",
+    KeySweepAction,
+    PAIRING_ACTION_SCHEMA,
+    synchronous=True,
+)
+async def key_sweep_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    return var
+
 
 ImportMeshAction = fastcon_ns.class_(
     "ImportMeshAction", automation.Action, cg.Parented.template(FastconController)

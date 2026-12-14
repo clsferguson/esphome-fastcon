@@ -83,6 +83,12 @@ namespace esphome
             void press_action() override;
         };
 
+        class FastconKeySweepButton : public FastconDiscoveryButton
+        {
+        protected:
+            void press_action() override;
+        };
+
         class FastconIdentifyPendingButton : public FastconDiscoveryButton
         {
         protected:

@@ -49,7 +49,7 @@ class DiscoveryConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 source = (root / "build/src/main.cpp").read_text()
-                for name in ("Add light", "Identify pending light (turns on)",
+                for name in ("Add light", "Key Sweep", "Identify pending light (turns on)",
                              "Confirm visible light", "Clear Pairing"):
                     registrations = [line for line in source.splitlines()
                                      if "App.register_button(" in line and f'"{name}"' in line]

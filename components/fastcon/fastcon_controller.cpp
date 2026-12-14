@@ -956,6 +956,9 @@ namespace esphome
             this->key_sweep_active_ = true;
             ESP_LOGI(TAG, "Key sweep started: one all-bulbs ON probe per key, progress %u/10000",
                      (unsigned) this->key_sweep_candidate_);
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Key sweep: scanning";
+#endif
             return true;
         }
 
@@ -1037,7 +1040,13 @@ namespace esphome
                             ESP_LOGW(TAG, "Key sweep checkpoint save failed");
                     }
                     if (this->key_sweep_candidate_ % 500 == 0)
+                    {
                         ESP_LOGI(TAG, "App-key sweep progress: %u/10000", (unsigned) this->key_sweep_candidate_);
+#ifdef USE_FASTCON_DISCOVERY
+                        this->pairing_state_ =
+                            "Key sweep: " + std::to_string(this->key_sweep_candidate_) + "/10000";
+#endif
+                    }
                     if (this->key_sweep_candidate_ == 10000)
                     {
                         this->key_sweep_finish_not_found_();
@@ -1064,6 +1073,9 @@ namespace esphome
             this->clear_queue_for_key_change_();
             ESP_LOGI(TAG, "Key sweep recovered the mesh key after %u candidates",
                      (unsigned) this->key_sweep_candidate_);
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Key sweep: recovered the key";
+#endif
         }
 
         void FastconController::key_sweep_finish_not_found_()
@@ -1074,6 +1086,9 @@ namespace esphome
                 ESP_LOGW(TAG, "Key sweep checkpoint reset save failed");
             this->key_sweep_active_ = false;
             ESP_LOGW(TAG, "Key sweep exhausted all 10000 keys without a response");
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Key sweep: no paired light found";
+#endif
         }
 
         void FastconController::key_sweep_restore_key_()

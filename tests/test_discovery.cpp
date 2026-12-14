@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstdio>
@@ -2880,7 +2881,7 @@ static void test_issue61_busy()
     pair_mesh(3); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); retry_pair(c);
-    assert(sensor.state == "Pairing active; press Pair to cancel or confirm");
+    assert(sensor.state == "Pairing active; press Add light to cancel or confirm");
 }
 
 static void test_pair_quiet_boot()
@@ -2917,7 +2918,7 @@ static void test_issue70_grace_and_storage()
     pair_tick(c,t,6000,{pair_identity(4),pair_identity(5)});
     assert(pair_candidates(c) == 2 && c.discovery_.count == 0 && pair_writes() == 0);
     pair_next(c);
-    assert(pair_state(c) == "Select a listed DID, then press Pair");
+    assert(pair_state(c) == "Select a listed DID, then press Add light");
     select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
     assert(pair_writes() > 0 && c.discovery_.bulbs[0].did[0] == 5);
 
@@ -2936,7 +2937,7 @@ static void test_review_single_unselected()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == 0 && c.discovery_.count == 0);
-    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204 060504030205");
+    assert(s.state == "Select a listed DID, then press Add light stage=seen 060504030204 060504030205");
     select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     assert(pair_writes() > 0);
     for (const auto &ad : test_advertisements) {
@@ -2953,8 +2954,8 @@ static void test_review_stale_index()
     const std::string invalid_state=pair_state(c);
     pair_next(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == 0);
-    assert(invalid_state == "Invalid index; select then Pair");
-    assert(s.state == "Select a listed DID, then press Pair stage=seen 060504030204 060504030205");
+    assert(invalid_state == "Invalid index; select then Add light");
+    assert(s.state == "Select a listed DID, then press Add light stage=seen 060504030204 060504030205");
     select_pair_candidate(c,2); pair_next(c); pair_tick(c,t,4000,{pair_identity(5)});
     assert(pair_writes() > 0);
     for (const auto &ad : test_advertisements) {
@@ -2973,7 +2974,7 @@ static void test_review_stale_index_confirmed()
     const auto saved=c.discovery_;
     select_pair_candidate(c,17);
     assert(std::memcmp(&saved,&c.discovery_,sizeof(saved)) == 0);
-    assert(s.state == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=060504030204 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
+    assert(s.state == "Selection unchanged. Use Add light to retry selected=060504030204 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
     pair_tick(c,t,10000,{pair_identity(4),pair_identity(5)});
     assert(pair_writes() == writes);
     retry_pair(c); pair_tick(c,t,4000,{pair_identity(4),pair_identity(5)});
@@ -2990,7 +2991,7 @@ static void test_review_invalid_confirmed()
     select_pair_candidate(c,1); pair_next(c); pair_tick(c,t,4000,{pair_identity(4)});
     const auto writes=pair_writes(); assert(writes > 0);
     select_pair_candidate(c,17);
-    assert(pair_state(c) == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard");
+    assert(pair_state(c) == "Selection unchanged. Use Add light to retry");
     pair_tick(c,t,10000,{pair_identity(4)});
     assert(pair_writes() == writes && c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 4);
 }
@@ -3042,13 +3043,13 @@ static void test_issue64_recovery_stages()
             assert(s.state == "cancelled_pending selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
         } else {
             test_now += 35000; c.loop(); t.tick(c);
-            assert(s.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware reason=no_confirmation_after_write");
+            assert(s.state == "Window expired. Use Identify pending light or retry with Add light selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware reason=no_confirmation_after_write");
         }
         const auto saved=c.discovery_;
         TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
         FastconPairingSensor rs; rs.set_controller(&reboot); reboot.set_pairing_sensor(&rs); pair_boot(reboot,rt);
         assert(std::memcmp(&saved,&reboot.discovery_,sizeof(saved)) == 0);
-        assert(rs.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+        assert(rs.state == "Selection retained. Use Identify pending light or retry with Add light selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
     }
 }
 static void test_issue64_adoption_blob_failure()
@@ -3090,7 +3091,7 @@ static void test_issue64_counter_persists()
     FastconPairingSensor restored; restored.set_controller(&reboot); reboot.set_pairing_sensor(&restored);
     pair_boot(reboot,rt);
     assert(std::memcmp(&reserved, &reboot.discovery_, sizeof(reserved)) == 0);
-    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
+    assert(restored.state == "Selection retained. Use Identify pending light or retry with Add light selected=060504030204 stage=write attempted; SET_KEY recorded 1 time(s) with this firmware");
     reboot.clear_pairing();
     std::array<uint8_t,16> cleared{};
     assert((global_preferences->make_preference<std::array<uint8_t,16>>(1 ^ 0x4154544dU,true).load(&cleared)));
@@ -3122,7 +3123,7 @@ static void test_issue64_reserved_stage()
     assert(global_preferences->make_preference<DiscoveryRecord>(1,true).load(&saved));
     assert(saved.count == 1 && saved.bulbs[0].did[0] == 4 && saved.bulbs[0].light_id == 1);
     assert(pair_writes() == 0);
-    assert(sensor.state == "Selected; press Pair selected=060504030204 stage=reserved");
+    assert(sensor.state == "Selected; press Add light selected=060504030204 stage=reserved");
 }
 static void test_issue62_four_shared_candidates()
 {
@@ -3172,7 +3173,7 @@ static void test_issue62_timeout_without_selection()
     pair_next(c); pair_tick(c,t,26000); pair_tick(c,t,9000,{pair_identity(4)});
     assert(c.discovery_.count == 0 && "expiry without selection must not reserve a target");
     assert(pair_writes() == 0);
-    assert(sensor.state == "Window expired; press Pair and power-cycle bulbs, then select a DID reason=missed_deadline");
+    assert(sensor.state == "Window expired; press Add light and power-cycle bulbs, then select a DID reason=missed_deadline");
 }
 
 static void test_issue62_overflow_candidates()
@@ -3220,9 +3221,9 @@ static void test_issue62_candidate_bound()
         assert(sensor.state.find(did) != std::string::npos);
     }
     select_pair_candidate(c,257);
-    assert(pair_state(c) == "Invalid index; select then Pair" && c.discovery_.count == 0 && sensor.state.size() <= 255);
+    assert(pair_state(c) == "Invalid index; select then Add light" && c.discovery_.count == 0 && sensor.state.size() <= 255);
     pair_tick(c,t,1000,{pair_identity(17)});
-    assert(pair_state(c) == "Too many candidates; power fewer bulbs and press Pair again" && pair_writes() == 0);
+    assert(pair_state(c) == "Too many candidates; power fewer bulbs and press Add light again" && pair_writes() == 0);
 }
 static void test_issue62_selection_storage_failure()
 {
@@ -3252,7 +3253,7 @@ static void test_issue62_expiry_after_selection()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
     assert(c.discovery_.count == 1 && c.discovery_.bulbs[0].did[0] == 5);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved reason=missed_deadline");
+    assert(sensor.state == "Window expired. Use Identify pending light or retry with Add light selected=060504030205 stage=reserved reason=missed_deadline");
 }
 static void test_issue62_reboot_after_lost_confirmation()
 {
@@ -3265,7 +3266,7 @@ static void test_issue62_reboot_after_lost_confirmation()
     FastconPairingSensor sensor; sensor.set_controller(&reboot); reboot.set_pairing_sensor(&sensor);
     const auto count=test_advertisements.size(); pair_boot(reboot,rt); pair_tick(reboot,rt,1000);
     assert(test_advertisements.size() == count);
-    assert(sensor.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
+    assert(sensor.state == "Selection retained. Use Identify pending light or retry with Add light selected=060504030205 stage=write attempted; SET_KEY recorded 2 time(s) with this firmware");
 }
 static void test_issue62_stale_selection()
 {
@@ -3284,7 +3285,7 @@ static void test_issue62_selection_survives_restart()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     select_pair_candidate(c,2); pair_tick(c,t,35000);
-    assert(sensor.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=reserved reason=missed_deadline");
+    assert(sensor.state == "Window expired. Use Identify pending light or retry with Add light selected=060504030205 stage=reserved reason=missed_deadline");
     const auto writes=pair_writes(); retry_pair(c);
     assert(sensor.state == "Retry active; power-cycle selected bulb selected=060504030205 stage=reserved");
     pair_tick(c,t,5000,{pair_identity(5)});
@@ -3296,10 +3297,10 @@ static void test_issue62_selection_survives_restart()
     TestController reboot; esp32_ble_tracker::ESP32BLETracker rt;
     FastconPairingSensor restored; restored.set_controller(&reboot); reboot.set_pairing_sensor(&restored);
     pair_boot(reboot,rt);
-    assert(restored.state == "Selection retained; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
+    assert(restored.state == "Selection retained. Use Identify pending light or retry with Add light selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware");
     retry_pair(reboot); pair_tick(reboot,rt,35000,{pair_identity(4)});
     assert(pair_state(reboot) == "timeout_pending");
-    assert(restored.state == "Window expired; press Retry pending and power-cycle selected bulb selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware reason=missed_deadline");
+    assert(restored.state == "Window expired. Use Identify pending light or retry with Add light selected=060504030205 stage=write attempted; SET_KEY recorded 3 time(s) with this firmware reason=missed_deadline");
     assert(reboot.discovery_.bulbs[0].did[0] == 5);
 }
 
@@ -3310,18 +3311,18 @@ static void test_issue63_no_eligible_terminal()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,35000);
     assert(pair_state(c) == "no_eligible_identity");
-    assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled; press Pair and power-cycle bulbs reason=no_eligible_reply");
+    assert(sensor.state == "No bulb found; 30 s, 12 WAKE scheduled. Press Add light and power-cycle bulbs reason=no_eligible_reply");
     pair_mesh(0);
     TestController d; esp32_ble_tracker::ESP32BLETracker dt; pair_boot(d,dt);
     pair_next(d); pair_tick(d,dt,26000); pair_tick(d,dt,9000,{pair_identity(4)});
-    assert(pair_state(d) == "Window expired; press Pair and power-cycle bulbs, then select a DID");
+    assert(pair_state(d) == "Window expired; press Add light and power-cycle bulbs, then select a DID");
     pair_mesh(0);
     TestController e; esp32_ble_tracker::ESP32BLETracker et; pair_boot(e,et);
     FastconPairingSensor quiet; quiet.set_controller(&e); e.set_pairing_sensor(&quiet);
     pair_next(e); esp32_ble::test_ble.active = false;
     pair_tick(e,et,35000); esp32_ble::test_ble.active = true;
     assert(pair_state(e) == "no_eligible_identity");
-    assert(quiet.state == "No bulb found; 30 s, 0 WAKE scheduled; press Pair and power-cycle bulbs reason=no_eligible_reply");
+    assert(quiet.state == "No bulb found; 30 s, 0 WAKE scheduled. Press Add light and power-cycle bulbs reason=no_eligible_reply");
 }
 
 static void test_pair_shared_mac()
@@ -3331,7 +3332,7 @@ static void test_pair_shared_mac()
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4),pair_identity(5)});
     assert(pair_candidates(c) == 2 && pair_writes() == 0);
     pair_next(c); pair_tick(c,t,1000);
-    assert(pair_state(c) == "Select a listed DID, then press Pair" && c.warning && pair_writes() == 0);
+    assert(pair_state(c) == "Select a listed DID, then press Add light" && c.warning && pair_writes() == 0);
     assert(c.discovery_.count == 1); pair_stable(old,c);
 }
 static void pair_stage(TestController &c, esp32_ble_tracker::ESP32BLETracker &t)
@@ -3389,7 +3390,7 @@ static void test_pair_full()
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     pair_next(c); pair_tick(c,t,1500,{pair_identity(5)});
     pair_next(c); // Even a sole responder must be explicitly selected before capacity is checked.
-    assert(pair_state(c) == "Select a listed DID, then press Pair" && pair_writes() == 0);
+    assert(pair_state(c) == "Select a listed DID, then press Add light" && pair_writes() == 0);
     select_pair_candidate(c,1);
     assert(pair_state(c) == "No free slot; back up and review mappings" && c.warning && pair_writes() == 0);
     assert(c.discovery_.count == 4); pair_stable(old,c);
@@ -3427,7 +3428,7 @@ static void test_pair_timeout()
     const auto old = pair_mesh(3);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     pair_next(c); pair_tick(c,t,26000); pair_tick(c,t,9000,{pair_identity(4)});
-    assert(pair_state(c) == "Window expired; press Pair and power-cycle bulbs, then select a DID" && c.warning && c.ready() && pair_writes() == 0);
+    assert(pair_state(c) == "Window expired; press Add light and power-cycle bulbs, then select a DID" && c.warning && c.ready() && pair_writes() == 0);
     assert(c.discovery_.count == 3); pair_stable(old,c);
     pair_stage(c,t); pair_tick(c,t,4000,{pair_identity(4)}); assert(pair_writes() > 0);
     pair_tick(c,t,1500,{heartbeat(old.key,4)}); assert(pair_state(c) == "success");
@@ -3437,7 +3438,7 @@ static void test_pair_ambiguity()
     const auto old = pair_mesh(3);
     TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     pair_next(c); pair_tick(c,t,35000,{pair_identity(4),pair_identity(5)});
-    assert(pair_candidates(c) == 2 && pair_state(c) == "Window expired; press Pair and power-cycle bulbs, then select a DID" && c.warning && c.ready());
+    assert(pair_candidates(c) == 2 && pair_state(c) == "Window expired; press Add light and power-cycle bulbs, then select a DID" && c.warning && c.ready());
     assert(pair_writes() == 0 && c.discovery_.count == 3); pair_stable(old,c);
 }
 static void test_pair_interlock()
@@ -3687,7 +3688,7 @@ static void test_retry_active_busy()
     TestController pairing; esp32_ble_tracker::ESP32BLETracker tp;
     pair_boot(pairing,tp); pair_stage(pairing,tp);
     const auto reserved = pairing.discovery_;
-    retry_pair(pairing); assert(pair_state(pairing) == "Pairing active; press Pair to cancel or confirm");
+    retry_pair(pairing); assert(pair_state(pairing) == "Pairing active; press Add light to cancel or confirm");
     assert(std::memcmp(&pairing.discovery_, &reserved, sizeof(reserved)) == 0);
     pair_tick(pairing,tp,1500,{heartbeat(claimed.key,4)});
     assert(pair_state(pairing) == "success"); pair_stable(claimed,pairing);
@@ -3705,9 +3706,9 @@ static void test_issue64_progression_evidence()
     FastconPairingSensor sensor; sensor.set_controller(&c); c.set_pairing_sensor(&sensor);
     pair_next(c); pair_tick(c,t,2000,{pair_identity(4), pair_identity(4)});
     assert(c.pairing_candidate_count() == 1 && c.discovery_.count == 0);
-    assert(sensor.state == "Select index; then press Pair stage=seen 060504030204");
+    assert(sensor.state == "One light found, checking for others stage=seen 060504030204");
     select_pair_candidate(c,1);
-    assert(sensor.state == "Selected; press Pair selected=060504030204 stage=reserved");
+    assert(sensor.state == "Selected; press Add light selected=060504030204 stage=reserved");
     const auto record = c.discovery_;
     pair_next(c);
     for (unsigned count=1; count<=3; count++) {
@@ -4079,7 +4080,7 @@ static void review_apply_pair()
     pair_mesh(1); TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
     FastconPairingSensor s; s.set_controller(&c); c.set_pairing_sensor(&s);
     pair_next(c); assert(!c.apply_mesh_key("31323334"));
-    assert(s.state == "Pairing active; press Pair to cancel or confirm");
+    assert(s.state == "Pairing active; press Add light to cancel or confirm");
 }
 static void review_apply_identify()
 {
@@ -4104,7 +4105,7 @@ static void review_identify_busy(bool radio)
     if (radio) c.adv_state_=TestController::AdvertiseState::ADVERTISING; else pair_next(c);
     assert(!c.identify_light(1,false));
     assert(s.state == (radio ? "Radio busy; wait for it to stop, then retry Identify" :
-                              "Pairing active; press Pair to cancel or confirm"));
+                              "Pairing active; press Add light to cancel or confirm"));
 }
 static void review_pending_import()
 {
@@ -4217,7 +4218,7 @@ static void test_unknown_did_sensor(bool staged)
         auto frame = pair_identity(4);
         std::fill(frame.begin() + 4, frame.begin() + 10, 0);
         pair_next(c); pair_tick(c,t,2000,{frame});
-        assert(sensor.state == "Select index; then press Pair stage=seen none");
+        assert(sensor.state == "One light found, checking for others stage=seen none");
     } else {
         c.discovery_.bulbs[0].did = {};
         retry_pair(c);
@@ -4794,6 +4795,12 @@ static void test_app_key_generation()
     sensor.set_controller(&controller);
     controller.set_key_sensor(&sensor);
     pair_boot(controller, tracker);
+    FastconAddLightButton add;
+    add.set_controller(&controller);
+    assert(sensor.state == "unknown");
+    assert((controller.mesh_key_ == std::array<uint8_t, 4>{}));
+    add.press();
+    assert(controller.pairing_active());
     // The deterministic native random_uint32 stub returns 0x12345678.
     for (auto byte : controller.mesh_key_) assert(byte >= '0' && byte <= '9');
     assert(sensor.state != "unknown" && sensor.state.size() == 8);
@@ -4816,8 +4823,126 @@ static void test_app_key_generation()
     assert(old.mesh_key_ == legacy.key && !old.ready());
 }
 
+static void test_late_plug_in_and_identity()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    pair_boot(controller, tracker);
+    FastconAddLightButton add;
+    add.set_controller(&controller);
+    add.press();
+    pair_tick(controller, tracker, 15000);
+    const auto wakes = controller.pairing_wakes_scheduled();
+    assert(wakes > 0 && wakes < 12);
+    pair_tick(controller, tracker, 2200);
+    assert(controller.pairing_wakes_scheduled() > wakes);
+    const auto key = controller.mesh_key_;
+    auto reply = pair_identity(7);
+    std::copy(key.begin(), key.end(), reply.begin() + 12);
+    reply[5] = key[1] ^ 1;
+    pair_tick(controller, tracker, 3000, {pair_identity(7), reply});
+    assert(controller.discovery_.count == 0 && pair_writes() == 0);
+    pair_tick(controller, tracker, 3400, {pair_identity(7)});
+    assert(pair_writes() > 0 && controller.discovery_.bulbs[0].pending());
+    auto wrong_key = reply;
+    wrong_key.back() ^= 1;
+    auto wrong_number = reply;
+    wrong_number[5] ^= 1;
+    auto control = reply;
+    control[0] = DEFAULT_ENCRYPT_KEY[0] ^ 0x50;
+    pair_tick(controller, tracker, 1000, {wrong_key, wrong_number, control});
+    assert(controller.discovery_.bulbs[0].pending());
+    for (int i = 0; i < 100 && !tracker.scanning; i++)
+        pair_tick(controller, tracker, 10);
+    assert(tracker.scanning);
+    receive(controller, reply, 43);
+    assert(controller.discovery_.bulbs[0].pending());
+    receive(controller, reply, 42);
+    assert(controller.discovery_.bulbs[0].claimed == 1 && pair_state(controller) == "success");
+    assert(controller.pairing_wakes_scheduled() <= 12 && pair_writes() <= 3);
+}
+
+static void test_add_light_buttons()
+{
+    test_preferences.clear();
+    test_advertisements.clear();
+    TestController controller;
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    FastconLight first(0), second(0);
+    first.set_slot(1);
+    second.set_slot(2);
+    for (auto *slot : {&first, &second}) {
+        slot->set_controller(&controller);
+        controller.register_light(slot);
+    }
+    FastconAddLightButton add;
+    FastconIdentifyPendingButton identify;
+    FastconConfirmPendingButton confirm;
+    add.set_controller(&controller);
+    identify.set_controller(&controller);
+    confirm.set_controller(&controller);
+    pair_boot(controller, tracker);
+    identify.press();
+    confirm.press();
+    assert(!controller.identify_light(1));
+    assert(controller.is_queue_empty() && controller.discovery_.count == 0);
+
+    test_sync_fail_after = 0;
+    add.press();
+    test_sync_fail_after = -1;
+    assert(pair_state(controller) == "storage_error" && !controller.pairing_active());
+    assert((controller.mesh_key_ == std::array<uint8_t, 4>{}));
+    assert(test_advertisements.empty());
+
+    add.press();
+    const auto key = controller.mesh_key_;
+    pair_tick(controller, tracker, 8000, {pair_identity(8)});
+    assert(pair_writes() > 0);
+    for (const auto &packet : test_advertisements) {
+        const auto body = pair_body(packet, key);
+        if (((body[0] >> 4) & 7) == 2) {
+            assert(body[4] == 8 && body[10] == 1);
+            assert(std::equal(key.begin(), key.end(), body.begin() + 12));
+        }
+    }
+    pair_tick(controller, tracker, 1000, {heartbeat(key, 1)});
+    assert(pair_state(controller) == "success" && first.get_light_id() == 1);
+
+    add.press();
+    pair_tick(controller, tracker, 31000, {pair_identity(9)});
+    assert(controller.discovery_.bulbs[1].pending() && controller.mesh_key_ == key);
+    assert(first.get_light_id() == 1 && second.get_light_id() == 0);
+    confirm.press();
+    assert(controller.discovery_.bulbs[1].pending());
+    test_advertisements.clear();
+    identify.press();
+    pair_tick(controller, tracker, 31000);
+    confirm.press();
+    assert(controller.discovery_.bulbs[1].pending() && test_advertisements.size() == 1);
+    const auto probe = pair_body(test_advertisements.front(), key);
+    assert(probe[4] == 0x22 && probe[5] == 2 && probe[6] == 0xa0);
+    identify.press();
+    pair_tick(controller, tracker, 1000);
+    confirm.press();
+    assert(pair_state(controller) == "identify_manual" && second.get_light_id() == 2);
+    assert(test_advertisements.size() == 2);
+
+    TestController reboot;
+    esp32_ble_tracker::ESP32BLETracker reboot_tracker;
+    pair_boot(reboot, reboot_tracker);
+    assert(reboot.mesh_key_ == key && reboot.discovery_.bulbs[0].claimed == 1);
+    assert(reboot.discovery_.bulbs[1].claimed == 2);
+    add.set_controller(&reboot);
+    add.press();
+    assert(pair_state(reboot) == "searching" && reboot.mesh_key_ == key);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1) test_late_plug_in_and_identity();
+    if (argc == 1) test_add_light_buttons();
     if (argc == 1) { test_add_generates_shared_key_after_clear(); test_add_preserves_manual_key_after_clear(); }
     if (argc > 1 && std::string(argv[1]) == "add-generates-key") { test_add_generates_shared_key_after_clear(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "add-manual-key") { test_add_preserves_manual_key_after_clear(); return 0; }

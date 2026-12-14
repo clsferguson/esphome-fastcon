@@ -27,7 +27,6 @@ namespace esphome
                 saved.candidate <= 10000 && saved.phase <= DiscoveryPhase::RETAINED)
             {
                 this->discovery_ = saved;
-                this->discovery_loaded_ = true;
                 this->mesh_key_ = saved.key;
             }
             else if (this->has_configured_key_)
@@ -99,7 +98,7 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
             if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
             {
-                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Add light to cancel or confirm" :
                                       this->identify_active_ ? "Identify active; wait for it to finish" :
                                       "Import listening; wait for it to finish", true);
                 return false;
@@ -228,7 +227,7 @@ namespace esphome
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
                 const char *reason = this->tracker_ == nullptr ? "Import unavailable; configure discovery" :
-                    this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                    this->pairing_active_ ? "Pairing active; press Add light to cancel or confirm" :
                     this->identify_active_ ? "Identify active; wait for it to finish" :
                     this->import_listening_ ? "Import listening; wait for it to finish" :
                     this->discovery_.phase == DiscoveryPhase::FACTORY && !this->discovery_stopped_ ?
@@ -318,13 +317,13 @@ namespace esphome
             return true;
         }
 
-        bool FastconController::identify_light(uint8_t light_id, bool confirm_visible)
+        bool FastconController::identify_light(uint8_t light_id, bool confirm_visible, uint8_t brightness)
         {
             const uint32_t operation_started = millis();
             this->expire_owner_session_();
             if (this->pairing_active_ || this->import_listening_)
             {
-                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Pair to cancel or confirm" :
+                this->report_pairing_(this->pairing_active_ ? "Pairing active; press Add light to cancel or confirm" :
                                       "Import listening; wait for it to finish", true);
                 this->log_owner_terminal_("identify", "rejected:busy", operation_started);
                 return false;
@@ -406,6 +405,15 @@ namespace esphome
                 this->log_owner_terminal_("identify", "rejected:busy", operation_started);
                 return false;
             }
+            // A fresh controller has no usable address space before its first Add.
+            // Reserving a number now would block that session with a keyless slot.
+            if (this->discovery_.count == 0 && !this->discovery_.key_known &&
+                this->discovery_.key == std::array<uint8_t, 4>{})
+            {
+                this->report_pairing_("Use Add light or import a mesh first", true);
+                this->log_owner_terminal_("identify", "rejected:unavailable", operation_started);
+                return false;
+            }
             // The selected address is never inferred or swept. Reserve unknown numbers
             // durably before lighting them, but do not mark them as confirmed.
             uint8_t index = 0;
@@ -441,7 +449,7 @@ namespace esphome
             this->identify_id_ = light_id;
             this->owner_session_started_ = millis();
             this->reset_owner_io_();
-            this->queue_discovery_(DISCOVERY_QUEUE_KEY, this->single_control(light_id, {0xff}));
+            this->queue_discovery_(DISCOVERY_QUEUE_KEY, this->single_control(light_id, {uint8_t(0x80 | brightness)}));
             return true;
         }
 
@@ -544,7 +552,7 @@ namespace esphome
                     // A write may already have reached this bulb: retain the
                     // pending assignment but revoke the active radio session.
                     this->log_owner_terminal_("pair_next", "rejected:selection_locked", millis());
-                    this->end_pairing_("Selection unchanged; Retry pending to confirm or Clear Pairing to discard", true);
+                    this->end_pairing_("Selection unchanged. Use Add light to retry", true);
                     return;
                 }
                 if (this->pairing_active_ && this->pairing_target_ < this->discovery_.count)
@@ -566,7 +574,7 @@ namespace esphome
                     this->pairing_factory_seen_ = false;
                 }
                 this->report_pairing_(this->pairing_active_ && millis() - this->pairing_started_ < PAIRING_DEADLINE_MS ?
-                    "Invalid index; select then Pair" : "Stale index; restart Pair", true);
+                    "Invalid index; select then Add light" : "Stale index; restart Add light", true);
                 this->log_owner_terminal_("pair_next", "rejected:invalid_index", millis());
                 return;
             }
@@ -613,22 +621,22 @@ namespace esphome
             this->pairing_selection_save_failed_ = false;
             this->pairing_target_ = slot;
             this->pairing_factory_seen_ = true;
-            this->report_pairing_("Selected; press Pair", false);
+            this->report_pairing_("Selected; press Add light", false);
         }
 
         void FastconController::end_pairing_(const char *state, bool warning)
         {
             const std::string outcome(state);
             const char *reason = outcome == "no_eligible_identity" ? "no_eligible_reply" :
-                outcome == "Window expired; press Pair and power-cycle bulbs, then select a DID" ?
+                outcome == PAIRING_SELECTION_TIMEOUT ?
                     (this->pairing_candidates_.size() > 1 ? "multiple_awaiting_selection" : "missed_deadline") :
                 outcome == "timeout_pending" ? (this->pairing_writes_ ? "no_confirmation_after_write" : "missed_deadline") :
                 outcome == "radio_error" || outcome == "radio_unknown" ? "radio_error" :
                 outcome == "success" ? "success" :
                 outcome == "storage_error" ? "storage_error" :
                 outcome == "pending_retry" ? "pending_mismatch" :
-                outcome == "Selection unchanged; Retry pending to confirm or Clear Pairing to discard" ? "selection_locked" :
-                outcome == "Too many candidates; power fewer bulbs and press Pair again" ? "multiple_awaiting_selection" :
+                outcome == "Selection unchanged. Use Add light to retry" ? "selection_locked" :
+                outcome == "Too many candidates; power fewer bulbs and press Add light again" ? "multiple_awaiting_selection" :
                 outcome == "Attempt counter full; clear pairing after backup" ? "counter_full" :
                 outcome == "cancelled" || outcome == "cancelled_pending" ? "cancelled" : "other";
             std::string did = "none";
@@ -666,7 +674,7 @@ namespace esphome
             this->pairing_elapsed_seconds_ = (millis() - this->pairing_started_) / 1000;
             if (!this->pairing_confirmed_ && this->pairing_target_ >= this->discovery_.count)
                 this->end_pairing_(this->pairing_candidates_.empty() ? "no_eligible_identity" :
-                    "Window expired; press Pair and power-cycle bulbs, then select a DID", true);
+                    PAIRING_SELECTION_TIMEOUT, true);
             else
                 this->end_pairing_("timeout_pending", true);
         }
@@ -767,7 +775,7 @@ namespace esphome
                 else if (this->pairing_candidates_.empty())
                     this->end_pairing_("cancelled", true);
                 else {
-                    this->report_pairing_("Select a listed DID, then press Pair", true);
+                    this->report_pairing_("Select a listed DID, then press Add light", true);
                     this->log_owner_terminal_("pair_next", "rejected:no_selection", millis());
                 }
                 return;
@@ -790,23 +798,9 @@ namespace esphome
                 this->log_owner_terminal_("pair_next", this->tracker_ == nullptr ? "rejected:unavailable" : "rejected:busy", millis());
                 return;
             }
-            uint8_t pending_index = 255;
-            for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (this->discovery_.bulbs[i].pending())
-                {
-                    pending_index = i;
-                    break;
-                }
-            if (pending_index != 255)
+            if (this->first_pending_index_() != 255)
             {
-                if (!this->begin_pairing_()) {
-                    this->log_owner_terminal_("pair_next", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
-                    return;
-                }
-                this->pairing_operation_ = "retry";
-                this->pairing_target_ = pending_index;
-                this->pairing_confirmed_ = true;
-                this->report_pairing_("retrying", false);
+                this->retry_pending();
                 return;
             }
             // Imported slot maps retain their existing full-capacity interlock.
@@ -821,51 +815,72 @@ namespace esphome
                         return;
                     }
             }
-            // A full clear leaves no operational mesh key. Generate once at the
-            // start of the add session, before any bulb can be written, and persist
-            // it so every bulb in this session (and later sessions) shares it.
-            // Explicit set_mesh_key() always wins, including after a clear.
-            if (this->has_configured_key_ &&
-                std::all_of(this->discovery_.key.begin(), this->discovery_.key.end(), [](uint8_t b) { return b == 0; }))
+            // The first Add after installation or Clear creates one shared key.
+            // Preserve old/imported meshes, including a known all-zero binary key.
+            if (this->discovery_.count == 0 && !this->discovery_.key_known &&
+                this->discovery_.key == std::array<uint8_t, 4>{})
             {
-                this->discovery_.key = this->configured_key_;
-                this->discovery_.configured_key = this->configured_key_;
-                this->discovery_.key_known = 1;
-                this->discovery_.runtime_override = 1;
-                this->mesh_key_ = this->configured_key_;
-                if (!this->save_discovery_()) {
-                    this->discovery_failed_ = true;
+                auto candidate = this->discovery_;
+                candidate.dismiss_clear_notice();
+                if (this->has_configured_key_)
+                {
+                    candidate.key = this->configured_key_;
+                    candidate.configured_key = this->configured_key_;
+                    candidate.key_known = 1;
+                    candidate.runtime_override = 1;
+                }
+                else
+                {
+                    candidate.key = app_mesh_key(random_uint32() % 10000);
+                    candidate.runtime_override = 2; // Generated, awaiting first confirmation.
+                }
+                if (!this->save_owner_discovery_(candidate))
+                {
                     this->report_pairing_("storage_error", true);
                     this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
                     return;
                 }
-            }
-            if (!this->has_configured_key_ &&
-                std::all_of(this->discovery_.key.begin(), this->discovery_.key.end(), [](uint8_t b) { return b == 0; }))
-            {
-                uint32_t value = random_uint32() % 10000;
-                for (size_t i = 0; i < this->discovery_.key.size(); i++) {
-                    this->discovery_.key[i] = '0' + value % 10;
-                    value /= 10;
-                }
-                this->discovery_.runtime_override = 2;
-                this->mesh_key_ = this->discovery_.key;
-                if (!this->save_discovery_()) {
-                    this->discovery_failed_ = true;
-                    this->report_pairing_("storage_error", true);
-                    this->log_owner_terminal_("pair_next", "rejected:storage_error", millis());
-                    return;
-                }
+                this->mesh_key_ = candidate.key;
             }
             if (!this->begin_pairing_())
                 this->log_owner_terminal_("pair_next", this->pairing_state_ == "storage_error" ? "rejected:storage_error" : "rejected:unavailable", millis());
+        }
+
+        uint8_t FastconController::first_pending_index_() const
+        {
+            for (uint8_t i = 0; i < this->discovery_.count; i++)
+                if (this->discovery_.bulbs[i].pending())
+                    return i;
+            return 255;
+        }
+
+        void FastconController::identify_pending(bool confirm_visible)
+        {
+            this->expire_owner_session_();
+            const uint8_t index = this->first_pending_index_();
+            if (index == 255)
+            {
+                if (!this->pairing_active_ && !this->identify_active_ && !this->import_listening_)
+                    this->report_pairing_("no_pending", true);
+                return;
+            }
+            const uint8_t id = this->discovery_.bulbs[index].light_id;
+            if (confirm_visible && !this->identify_active_)
+            {
+                if (!this->pairing_active_ && !this->import_listening_)
+                    this->report_pairing_("Identify pending light first", true);
+                return;
+            }
+            // Pairing already probes at full brightness. Make Identify visible
+            // even when the pending lamp has just responded to such a probe.
+            this->identify_light(id, confirm_visible, 32);
         }
 
         void FastconController::retry_pending()
         {
             if (this->pairing_active_)
             {
-                this->report_pairing_("Pairing active; press Pair to cancel or confirm", true);
+                this->report_pairing_("Pairing active; press Add light to cancel or confirm", true);
                 this->log_owner_terminal_("retry", "rejected:busy", millis());
                 return;
             }
@@ -891,13 +906,7 @@ namespace esphome
                 this->log_owner_terminal_("retry", "rejected:busy", millis());
                 return;
             }
-            uint8_t index = 255;
-            for (uint8_t i = 0; i < this->discovery_.count; i++)
-                if (this->discovery_.bulbs[i].pending())
-                {
-                    index = i; // stable slot order; one pending target per explicit retry
-                    break;
-                }
+            const uint8_t index = this->first_pending_index_();
             if (index == 255)
             {
                 this->report_pairing_("no_pending", true);
@@ -957,7 +966,7 @@ namespace esphome
             // Bound RAM use without silently discarding an eligible identity.
             if (this->pairing_candidates_.size() == 16)
             {
-                this->end_pairing_("Too many candidates; power fewer bulbs and press Pair again", true);
+                this->end_pairing_("Too many candidates; power fewer bulbs and press Add light again", true);
                 return true;
             }
             {
@@ -972,7 +981,8 @@ namespace esphome
                     if (i >= this->discovery_.count || this->discovery_.bulbs[i].empty()) free_slots++;
                 this->report_pairing_(this->pairing_selection_save_failed_ ? "storage_error" :
                     this->pairing_candidates_.size() > free_slots ? "Slots limited; select index" :
-                    "Select index; then press Pair", this->pairing_selection_save_failed_);
+                    this->pairing_candidates_.size() == 1 ? "One light found, checking for others" :
+                    "Select index; then press Add light", this->pairing_selection_save_failed_);
             }
             return true;
         }
@@ -1018,7 +1028,11 @@ namespace esphome
                 this->queue_discovery_(DISCOVERY_QUEUE_KEY,
                     encode_discovery_command(2, this->discovery_sequence_, inner, DEFAULT_ENCRYPT_KEY, DEFAULT_ENCRYPT_KEY[3]));
             }
-            else if (this->pairing_wakes_ < PAIRING_MAX_WAKES)
+            // Before a bulb appears, spread WAKE across the usable part of the
+            // 30 s session. Once seen, keep its short boot window active.
+            else if (this->pairing_wakes_ < PAIRING_MAX_WAKES &&
+                     (this->pairing_factory_seen_ || !this->pairing_candidates_.empty() ||
+                      millis() - this->pairing_started_ >= this->pairing_wakes_ * 2000U))
             {
                 this->pairing_wakes_++;
                 this->discovery_adv_duration_ = std::max<uint16_t>(400, this->adv_duration_);
@@ -1041,20 +1055,6 @@ namespace esphome
             this->tracker_->set_scan_continuous(false);
             this->tracker_->set_scan_duration(1); // seconds; also stopped after each short burst
             this->tracker_->set_scan_active(false);
-            if (!this->discovery_loaded_ && !this->has_configured_key_ && this->discovery_.phase == DiscoveryPhase::FACTORY && this->discovery_.count == 0)
-            {
-                uint32_t value = random_uint32() % 10000;
-                for (size_t i = 0; i < 4; i++) {
-                    this->discovery_.key[i] = '0' + value % 10;
-                    value /= 10;
-                }
-                // Value 2 marks an unconfirmed planted key, without changing key_known
-                // (which also controls readiness). Older firmware treats it as true.
-                this->discovery_.runtime_override = 2;
-                // One SHARED controller key, not a different key per bulb: group 0 must work.
-                if (!this->save_discovery_())
-                    this->discovery_failed_ = true;
-            }
             if (this->discovery_.phase == DiscoveryPhase::RECOVERY ||
                 this->discovery_.phase == DiscoveryPhase::ENUMERATE)
             {
@@ -1066,7 +1066,7 @@ namespace esphome
             }
             if (this->discovery_.phase == DiscoveryPhase::RETAINED)
                 ESP_LOGW(TAG, "Provisioning inactive; saved key, claimed and pending bulbs retained. "
-                              "Use Pair next bulb or Retry pending; no automatic provisioning or key sweep");
+                              "Use Add light. no automatic provisioning or key sweep");
             // Boot is passive, including old partially adopted FACTORY checkpoints.
             // Keep the v1 record byte layout; explicit Retry pending is the only resume.
             if (this->discovery_.phase == DiscoveryPhase::FACTORY)
@@ -1275,6 +1275,19 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
+                if (this->pairing_active_ && this->pairing_confirmed_ && this->pairing_writes_ > 0 &&
+                    this->pairing_target_ < this->discovery_.count &&
+                    (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING))
+                {
+                    const auto &target = this->discovery_.bulbs[this->pairing_target_];
+                    if (target.pending() && target.mac == device.address_uint64() &&
+                        matches_keyed_identity(frame, this->mesh_key_, target.light_id))
+                    {
+                        this->confirm_bulb_(this->pairing_target_);
+                        this->end_pairing_(this->discovery_failed_ ? "storage_error" : "success", this->discovery_failed_);
+                        return true;
+                    }
+                }
                 if (this->pairing_active_ && decode_factory_identity(frame, did))
                 {
                     handled |= this->parse_pairing_identity_(did, device.address_uint64());
@@ -1507,7 +1520,7 @@ namespace esphome
                                      found ? DiscoveryPhase::DONE : DiscoveryPhase::FAILED;
             this->discovery_stopped_ = pending || !found;
             if (pending)
-                ESP_LOGW(TAG, "Factory keying partially confirmed; pending identities retained. Use Retry pending");
+                ESP_LOGW(TAG, "Factory keying partially confirmed; pending identities retained. Use Add light");
             if (!this->save_discovery_())
                 this->discovery_failed_ = true;
             if (found)
@@ -1558,7 +1571,7 @@ namespace esphome
             else if (this->discovery_.count != 0)
             {
                 // A lost confirmation must not discard a key already written to a bulb.
-                ESP_LOGW(TAG, "Factory keying unconfirmed; saved pending identities retained. Use Retry pending");
+                ESP_LOGW(TAG, "Factory keying unconfirmed; saved pending identities retained. Use Add light");
                 this->discovery_stopped_ = true;
             }
             else
@@ -1631,6 +1644,7 @@ namespace esphome
                     if (!this->pairing_selection_save_failed_ && this->pairing_target_ < this->discovery_.count)
                     {
                         this->pairing_confirmed_ = true;
+                        this->pairing_round_ = 2; // Send SET_KEY on the next available round.
                         this->report_pairing_("pairing", false);
                     }
                 }

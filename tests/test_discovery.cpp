@@ -47,6 +47,15 @@ public:
     using FastconController::tracker_;
     using FastconController::adv_state_;
     using FastconController::AdvertiseState;
+    using FastconController::key_sweep_active_;
+    using FastconController::key_sweep_candidate_;
+    using FastconController::key_sweep_wake_sent_;
+    using FastconController::key_sweep_wake_round_;
+    using FastconController::key_sweep_heartbeat_;
+    using FastconController::key_sweep_phase_;
+    using FastconController::KeySweepPhase;
+    using FastconController::key_sweep_loop_;
+    using FastconController::KEY_SWEEP_LISTEN_MS;
     bool auto_stop_completion{true};
     bool auto_raw_completion{true};
     bool start_completion_pending{false};
@@ -4939,6 +4948,131 @@ static void test_add_light_buttons()
     assert(pair_state(reboot) == "searching" && reboot.mesh_key_ == key);
 }
 
+// ---- Manual 10,000-key sweep (#78) ----
+static void sweep_send_round(TestController &c)
+{
+    c.adv_state_ = TestController::AdvertiseState::IDLE;
+    c.clear_queue();
+    c.key_sweep_loop_(test_now);
+}
+
+static void sweep_listen_round(TestController &c)
+{
+    test_now += c.KEY_SWEEP_LISTEN_MS + 5;
+    c.adv_state_ = TestController::AdvertiseState::IDLE;
+    c.clear_queue();
+    c.key_sweep_loop_(test_now);
+}
+
+static void test_key_sweep()
+{
+    TestController c;
+    c.set_preference_key(1);
+    c.set_mesh_key(app_mesh_key(1234));
+    c.setup();
+    assert(c.start_key_sweep());
+    assert(c.key_sweep_active_);
+    assert(c.key_sweep_candidate_ == 0);
+
+    // Candidate 0 is a multiple of 4: the first round is a group-0 WAKE.
+    sweep_send_round(c);
+    assert(c.key_sweep_phase_ == TestController::KeySweepPhase::LISTEN);
+    assert(c.key_sweep_wake_round_);
+    assert(!c.is_queue_empty());
+
+    // The WAKE round does not consume a candidate; the same key is probed next.
+    sweep_listen_round(c);
+    assert(c.key_sweep_candidate_ == 0);
+    assert(c.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
+
+    // Second round for candidate 0: an all-bulbs ON probe under candidate key 0.
+    sweep_send_round(c);
+    assert(!c.key_sweep_wake_round_);
+    assert(c.mesh_key_ == app_mesh_key(0));
+    assert(!c.is_queue_empty());
+
+    // Broadcast done; the candidate advances.
+    sweep_listen_round(c);
+    assert(c.key_sweep_candidate_ == 1);
+    assert(c.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
+
+    // A heartbeat under candidate 1's key is adopted and persisted.
+    sweep_send_round(c);
+    assert(c.mesh_key_ == app_mesh_key(1));
+    receive(c, state_heartbeat(app_mesh_key(1), 2, 0xff));
+    assert(c.key_sweep_heartbeat_);
+    sweep_listen_round(c);
+    assert(!c.key_sweep_active_);
+    assert(c.mesh_key_ == app_mesh_key(1));
+    assert(c.discovery_.key == app_mesh_key(1));
+    assert(c.discovery_.key_known == 1);
+    DiscoveryRecord stored{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
+    assert(stored.key == app_mesh_key(1));
+    assert(stored.key_known == 1);
+}
+
+static void test_key_sweep_checkpoint_complete()
+{
+    TestController c;
+    c.set_preference_key(1);
+    DiscoveryRecord r{};
+    r.version = 1;
+    r.candidate = 49;
+    r.key = app_mesh_key(1234);
+    r.key_known = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&r));
+    c.set_mesh_key(app_mesh_key(1234));
+    c.setup();
+    assert(c.discovery_.candidate == 49);
+    assert(c.start_key_sweep());
+    assert(c.key_sweep_candidate_ == 49);
+
+    // 49 % 4 == 1 -> ON probe; advancing to 50 checkpoints the progress.
+    sweep_send_round(c);
+    assert(!c.key_sweep_wake_round_);
+    sweep_listen_round(c);
+    assert(c.key_sweep_candidate_ == 50);
+    DiscoveryRecord stored{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
+    assert(stored.candidate == 50);
+
+    // A fresh controller resumes from the checkpoint.
+    TestController c2;
+    c2.set_preference_key(1);
+    c2.set_mesh_key(app_mesh_key(1234));
+    c2.setup();
+    assert(c2.discovery_.candidate == 50);
+    assert(c2.start_key_sweep());
+    assert(c2.key_sweep_candidate_ == 50);
+}
+
+static void test_key_sweep_complete()
+{
+    TestController c;
+    c.set_preference_key(1);
+    DiscoveryRecord r{};
+    r.version = 1;
+    r.candidate = 9999;
+    r.key = app_mesh_key(1234);
+    r.key_known = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&r));
+    c.set_mesh_key(app_mesh_key(1234));
+    c.setup();
+    assert(c.start_key_sweep());
+    assert(c.key_sweep_candidate_ == 9999);
+
+    // 9999 % 4 == 3 -> ON probe; advancing reaches 10000 and finishes.
+    sweep_send_round(c);
+    assert(!c.key_sweep_wake_round_);
+    sweep_listen_round(c);
+    assert(!c.key_sweep_active_);
+    assert(c.mesh_key_ == app_mesh_key(1234)); // original key restored
+    DiscoveryRecord stored{};
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
+    assert(stored.candidate == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1) test_late_plug_in_and_identity();
@@ -4946,7 +5080,10 @@ int main(int argc, char **argv)
     if (argc == 1) { test_add_generates_shared_key_after_clear(); test_add_preserves_manual_key_after_clear(); }
     if (argc > 1 && std::string(argv[1]) == "add-generates-key") { test_add_generates_shared_key_after_clear(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "add-manual-key") { test_add_preserves_manual_key_after_clear(); return 0; }
-    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_import_foreign_key_warning(); }
+    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_key_sweep(); test_key_sweep_checkpoint_complete(); test_key_sweep_complete(); test_import_foreign_key_warning(); }
+    if (argc > 1 && std::string(argv[1]) == "key-sweep") { test_key_sweep(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "key-sweep-checkpoint") { test_key_sweep_checkpoint_complete(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "key-sweep-complete") { test_key_sweep_complete(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "saved-key-wins") { test_saved_key_wins_over_new_config(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "config-key-persistence") { test_config_key_persistence(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-space-runtime") { test_key_space_runtime(); return 0; }

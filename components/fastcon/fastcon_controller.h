@@ -47,6 +47,11 @@ namespace esphome
             void set_preference_key(uint32_t key) { preference_key_ = key; }
             void set_revision(const char *revision) { revision_ = revision; }
             bool apply_mesh_key(const std::string &key);
+            // Manual 10,000-key sweep (#78): recover paired lights that stay hidden.
+            bool start_key_sweep();
+            void stop_key_sweep();
+            bool key_sweep_active() const { return key_sweep_active_; }
+            uint16_t key_sweep_candidate() const { return key_sweep_candidate_; }
 #ifdef USE_FASTCON_DISCOVERY
             const DiscoveryRecord &discovery_record() const { return discovery_; }
             void clear_pairing();
@@ -371,6 +376,30 @@ namespace esphome
             std::array<uint8_t, 4> configured_key_{};
             bool has_configured_key_{false};
 
+            // Manual 10,000-key sweep (#78). Runs in both mesh-key modes: each
+            // candidate key is probed with an all-bulbs ON command while mesh_key_
+            // temporarily holds it, so the existing heartbeat decoders confirm it.
+            bool key_sweep_active_{false};
+            uint16_t key_sweep_candidate_{0};
+            bool key_sweep_wake_sent_{false};
+            bool key_sweep_wake_round_{false};
+            bool key_sweep_heartbeat_{false};
+            uint32_t key_sweep_round_at_{0};
+            uint8_t key_sweep_sequence_{1};
+            std::array<uint8_t, 4> key_sweep_saved_key_{};
+            enum class KeySweepPhase
+            {
+                SEND,
+                LISTEN
+            };
+            KeySweepPhase key_sweep_phase_{KeySweepPhase::SEND};
+            static constexpr uint32_t KEY_SWEEP_LISTEN_MS = 300;
+            void key_sweep_loop_(uint32_t now);
+            void queue_sweep_(uint32_t target, const std::vector<uint8_t> &data);
+            void key_sweep_adopt_();
+            void key_sweep_finish_not_found_();
+            void key_sweep_restore_key_();
+
             uint16_t adv_interval_min_{0x20};
             uint16_t adv_interval_max_{0x40};
             uint16_t adv_duration_{50};
@@ -391,6 +420,13 @@ namespace esphome
         public:
             TEMPLATABLE_VALUE(std::string, key)
             void play(const Ts &...x) override { this->parent_->apply_mesh_key(this->key_.value(x...)); }
+        };
+
+        template <typename... Ts>
+        class KeySweepAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            void play(const Ts &...) override { this->parent_->start_key_sweep(); }
         };
 
         template <typename... Ts>

@@ -1263,10 +1263,11 @@ namespace esphome
                 this->expire_pairing_();
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->is_self_device_(device))
                 return false;
-            if (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
+            if (!this->key_sweep_active_ &&
+                (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
                  this->discovery_.phase != DiscoveryPhase::DONE &&
                  this->discovery_.phase != DiscoveryPhase::RETAINED) ||
-                this->discovery_failed_ || this->restart_discovery_)
+                this->discovery_failed_ || this->restart_discovery_))
                 return false;
             bool handled = false;
             for (const auto &manufacturer : device.get_manufacturer_datas())
@@ -1327,6 +1328,8 @@ namespace esphome
                 if (!decode_heartbeat(frame, key, id))
                     continue;
                 handled = true;
+                if (this->key_sweep_active_)
+                    this->key_sweep_heartbeat_ = true;
                 if (this->import_listening_)
                 {
                     bool recorded = false;

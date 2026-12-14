@@ -50,13 +50,13 @@ namespace esphome
                 return;
             std::string state = this->controller_->pairing_state();
             if (state == "timeout_pending")
-                state = "Window expired; press Retry pending and power-cycle selected bulb";
+                state = "Window expired. Use Identify pending light or retry with Add light";
             else if (state == "pending_retry")
-                state = "Selection retained; press Retry pending and power-cycle selected bulb";
+                state = "Selection retained. Use Identify pending light or retry with Add light";
             else if (state == "no_eligible_identity")
             {
                 char message[128];
-                snprintf(message, sizeof(message), "No bulb found; %lu s, %u WAKE scheduled; press Pair and power-cycle bulbs",
+                snprintf(message, sizeof(message), "No bulb found; %lu s, %u WAKE scheduled. Press Add light and power-cycle bulbs",
                          (unsigned long) this->controller_->pairing_elapsed_seconds(),
                          (unsigned) this->controller_->pairing_wakes_scheduled());
                 state = message;
@@ -86,7 +86,7 @@ namespace esphome
             {
                 state += " " + diagnostic_did(candidate.did);
             }
-            if (this->controller_->pairing_state() == "Window expired; press Pair and power-cycle bulbs, then select a DID")
+            if (this->controller_->pairing_state() == PAIRING_SELECTION_TIMEOUT)
                 state += this->controller_->pairing_candidate_count() > 1 ? " reason=multiple_awaiting_selection" : " reason=missed_deadline";
             if (this->controller_->pairing_state() == "timeout_pending")
                 state += this->controller_->pairing_writes_scheduled() ? " reason=no_confirmation_after_write" : " reason=missed_deadline";
@@ -115,6 +115,24 @@ namespace esphome
                 this->published_ = true;
                 this->publish_state(state);
             }
+        }
+
+        void FastconAddLightButton::press_action()
+        {
+            if (this->controller_ != nullptr)
+                this->controller_->pair_next_bulb();
+        }
+
+        void FastconIdentifyPendingButton::press_action()
+        {
+            if (this->controller_ != nullptr)
+                this->controller_->identify_pending(false);
+        }
+
+        void FastconConfirmPendingButton::press_action()
+        {
+            if (this->controller_ != nullptr)
+                this->controller_->identify_pending(true);
         }
 
         void FastconClearPairingButton::press_action()

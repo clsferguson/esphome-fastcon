@@ -4,6 +4,7 @@ import esphome.final_validate as fv
 from esphome import automation
 from esphome.components import button, esp32_ble, esp32_ble_tracker, light, text_sensor
 from esphome.const import (
+    CONF_BUTTON,
     CONF_DISABLED_BY_DEFAULT,
     CONF_ENTITY_CATEGORY,
     CONF_ID,
@@ -112,8 +113,17 @@ FastconMacSensor = fastcon_ns.class_(
 FastconKeySensor = fastcon_ns.class_(
     "FastconKeySensor", text_sensor.TextSensor, cg.PollingComponent
 )
-FastconClearPairingButton = fastcon_ns.class_(
-    "FastconClearPairingButton", button.Button
+CONF_ADD_LIGHT = "add_light"
+CONF_CLEAR_PAIRING = "clear_pairing"
+CONF_IDENTIFY_PENDING = "identify_pending"
+CONF_CONFIRM_PENDING = "confirm_pending"
+
+# Each entry provides the entity ID key, C++ type, display name and icon.
+DISCOVERY_BUTTONS = (
+    (CONF_ADD_LIGHT, "FastconAddLightButton", "Add light", "mdi:lightbulb-plus"),
+    (CONF_IDENTIFY_PENDING, "FastconIdentifyPendingButton", "Identify pending light (turns on)", "mdi:lightbulb-on"),
+    (CONF_CONFIRM_PENDING, "FastconConfirmPendingButton", "Confirm visible light", "mdi:check"),
+    (CONF_CLEAR_PAIRING, "FastconClearPairingButton", "Clear Pairing", "mdi:link-off"),
 )
 
 
@@ -157,7 +167,6 @@ def validate_discovery(config):
 
 CONF_MAC_SENSOR = "mac_sensor"
 CONF_KEY_SENSOR = "key_sensor"
-CONF_CLEAR_PAIRING = "clear_pairing"
 CONF_PAIRING_SENSOR = "pairing_sensor"
 
 # Operational entity ids for discovery builds. They get auto-generated names; the
@@ -167,7 +176,10 @@ DISCOVERY_ENTITY_SCHEMA = cv.Schema(
         cv.GenerateID(CONF_PAIRING_SENSOR): cv.declare_id(FastconPairingSensor),
         cv.GenerateID(CONF_MAC_SENSOR): cv.declare_id(FastconMacSensor),
         cv.GenerateID(CONF_KEY_SENSOR): cv.declare_id(FastconKeySensor),
-        cv.GenerateID(CONF_CLEAR_PAIRING): cv.declare_id(FastconClearPairingButton),
+        **{
+            cv.GenerateID(key): cv.declare_id(fastcon_ns.class_(class_name, button.Button))
+            for key, class_name, _, _ in DISCOVERY_BUTTONS
+        },
     }
 )
 
@@ -296,18 +308,26 @@ async def to_code(config):
         })
         cg.add(pairing_sensor.set_controller(var))
         cg.add(var.set_pairing_sensor(pairing_sensor))
-        clear_pairing = cg.new_Pvariable(discovery[CONF_CLEAR_PAIRING])
-        await button.register_button(
-            clear_pairing,
-            {
-                CONF_ID: discovery[CONF_CLEAR_PAIRING],
-                CONF_NAME: "Clear Pairing",
-                CONF_ICON: "mdi:link-off",
-                CONF_ENTITY_CATEGORY: ENTITY_CATEGORY_CONFIG,
-                CONF_DISABLED_BY_DEFAULT: False,
-            },
-        )
-        cg.add(clear_pairing.set_controller(var))
+        # Respect existing template buttons on OTA upgrades. Registering another
+        # button with the same name gives both the same ESPHome object ID.
+        existing_buttons = {
+            item.get(CONF_NAME, "").casefold() for item in CORE.config.get(CONF_BUTTON, [])
+        }
+        for key, _, name, icon in DISCOVERY_BUTTONS:
+            if name.casefold() in existing_buttons:
+                continue
+            control = cg.new_Pvariable(discovery[key])
+            await button.register_button(
+                control,
+                {
+                    CONF_ID: discovery[key],
+                    CONF_NAME: name,
+                    CONF_ICON: icon,
+                    CONF_ENTITY_CATEGORY: ENTITY_CATEGORY_CONFIG,
+                    CONF_DISABLED_BY_DEFAULT: False,
+                },
+            )
+            cg.add(control.set_controller(var))
     else:
         tracker = CORE.config.get("esp32_ble_tracker")
         if tracker is not None:

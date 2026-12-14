@@ -273,17 +273,17 @@ These layouts were worked out by analysing the brMesh Android app (5.92), for in
 
 ## Auto-Discovery
 
-Auto-discovery is **experimental** (omit `mesh_key` or set `mesh_key: auto`). FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. For radio confirmation of membership, only eligible independent status counts; the accepted heartbeat format is still a synthetic, not hardware-validated contract — see [Receiving bulb state](#receiving-bulb-state).
+Auto-discovery is **experimental** (omit `mesh_key` or set `mesh_key: auto`). FastCon uses manufacturer-specific BLE **advertisements**, not GATT connections or Bluetooth SIG Mesh. For radio confirmation of membership, the controller accepts eligible independent status or a matching identity during the post-write scan. Both formats still need hardware validation — see [Receiving bulb state](#receiving-bulb-state).
 
 ### How auto-discovery works
 
 The controller saves **one shared mesh key** and a record for each slot: the bulb's six-byte factory identity (DID), if known, its assigned light number, and its confirmation provenance (pending, independent/legacy, manual or owner import). A slot is an ESPHome entity; a light number is the address used on the radio. They need not be the same number.
 
-New keys use the app-style 10,000-value ASCII-digit space so a future sweep fallback can search it if a key is lost; this firmware does not currently perform that sweep. Read and securely back up the generated eight-hex value from the **Mesh Key** text sensor, including before pairing any bulbs. Configuration and `fastcon.set_mesh_key` accept only keys in that space. `fastcon.import_mesh` accepts any valid eight-hex key to recover a known foreign mesh, but warns if it is outside the space: that mesh is not sweep-reclaimable until its bulbs are re-keyed. Existing saved keys are honored as-is, including older keys outside the space; no bulbs are automatically re-keyed.
+On a clean install, **Mesh Key** shows `unknown` until you press **Add light**. On the first press the controller saves four random ASCII digits before it starts pairing. The sensor displays those four bytes as eight hex characters. Back up that value and the **Paired Lights** numbers privately. Later bulbs share the saved key so that group commands reach them all. Existing meshes, including older imported keys, keep their keys across upgrades.
 
-- **You start provisioning.** An empty controller boots with no discovery advertising or scans. A finished controller does not resume provisioning, guess keys or automatically retry; it can still send your normal controls and, with claimed bulbs, run short passive telemetry scans. Reboot never resends unfinished owner-session commands. Persistence-only retries after a storage failure are not radio retries.
-- **Owner sessions are bounded.** Pair next bulb and Retry pending have a fixed **30-second deadline**, with at most **12 WAKE and 3 SET_KEY commands scheduled per session**. Sparse-import LISTEN and Identify also have 30-second windows; a known-mapping import finishes immediately. These are software command limits, not measured over-air packet counts. Clear Pairing is local and does not start a session.
-- **The saved key is reused.** On a fresh controller with no configured or persisted key, it is randomly seeded once as four ASCII digits (10,000 possible keys), like the app. Pair next bulb, Retry pending and Identify never rotate it. Quiet import deliberately replaces it with the supplied key; Clear Pairing wipes it.
+- **Start pairing yourself.** Boot and Clear Pairing leave provisioning idle. Clear forgets the local key and assignments. A restart preserves pending work for a deliberate retry.
+- **Time limits.** Add light has 30 seconds, with up to 12 WAKE and three SET_KEY requests. While searching, WAKE requests are spaced about two seconds apart so there is time to plug in the lamp. Plug it in promptly to leave time for selection and writing. The legacy `scan_timeout_s` option does not extend this window.
+- **Restoring a backup.** Use `fastcon.import_mesh` with a saved eight-hex key and known light numbers. This includes older non-digit keys. Configuration and `fastcon.set_mesh_key` accept only ASCII-digit keys encoded as hex.
 - **Read the outcome, not just the light entity.** Reported owner-session states go to the **Pairing State** sensor and logs; warnings flag failures or deliberate lighting. The sensor retains the last reported state, with staged DID(s) appended, even after the session is operationally idle. An optimistic Home Assistant state is not confirmation from a bulb.
 - **An unknown radio stops work.** The `RADIO_UNKNOWN` interlock ends active owner sessions and blocks control writes, provisioning transmissions and discovery scans until a late successful advertising-stop completion clears it or you reboot. Ended sessions and discarded commands are not replayed.
 
@@ -293,38 +293,25 @@ New keys use the app-style 10,000-value ASCII-digit space so a future sweep fall
 
 These paths are for **FastCon-compatible bulbs**. If your lights were paired with brMesh/brLight, check the protocol first: the similarly named brLight app can use a different protocol, as noted above. Discovery does not add support for that other protocol.
 
-**Before either route:** Your controller must already be configured for auto-discovery (`mesh_key: auto`, one configured `slot` per light, and `esp32_ble_tracker` with `continuous: false`), as in [Flashing four lights once](#flashing-four-lights-once). Add these two template buttons to your config:
-
-```yaml
-button:
-  - platform: template
-    name: Pair next bulb
-    on_press:
-      - fastcon.pair_next_bulb
-  - platform: template
-    name: Retry pending
-    on_press:
-      - fastcon.retry_pending
-```
+Use `mesh_key: auto`, configure one `slot` per light and set `esp32_ble_tracker` to `continuous: false`, as in [Flashing four lights once](#flashing-four-lights-once). The device creates **Add light**, **Identify pending light (turns on)**, **Confirm visible light** and **Clear Pairing** under Configuration. No pairing button YAML is required. You can remove an old Add light template. If you keep it, the generated button with that name is skipped to avoid duplicates.
 
 | Situation | Action | Result |
 | --- | --- | --- |
-| Factory-new bulb, never added to an app | Pair next bulb → power on → select its listed DID → Pair next bulb again | Installs the controller's shared key; a confirmed assignment binds one slot. |
+| Factory-new bulb, never added to an app | Press Add light once, then plug in one light | Installs the controller's shared key; a confirmed assignment binds one slot. |
 | App-paired bulbs; you know the app's current key and numbers | [Get the key with ADB](#finding-your-mesh-key-fallback), then `fastcon.import_mesh` with `replace_existing: true` and `light_ids` | Quiet takeover: saves that existing key and your mappings, with zero radio commands. |
-| App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Pair next flow, power-cycling only that bulb | A boot-window attempt may permit SET_KEY to replace its old key; acceptance on the field model still needs validation. |
+| App-paired bulb; you want to re-pair it without extracting the app key | Close the app; use the same Add light flow, power-cycling only that bulb | A boot-window attempt may permit SET_KEY to replace its old key; acceptance on the field model still needs validation. |
 | Whole working mesh moving to a new controller | Copy the old controller's **Mesh Key** and **Paired Lights** slot/number mapping into `fastcon.import_mesh`, with `replace_existing: true` | Keeps the bulbs' existing key; no bulb re-keying or lighting. See [Quiet transfer](#quiet-transfer-of-an-existing-working-mesh). |
 | You know the key/number but not which physical bulb it is | Run [Identify](#explicit-per-light-identify-and-visible-confirmation) for that one address | Turns that address on at full brightness; you can confirm what you personally saw. |
-| A saved assignment is pending | Retry pending; power-cycle only that target if needed. If it stays silent after `timeout_pending`, see [Identify and visible confirmation](#explicit-per-light-identify-and-visible-confirmation). | Resumes one saved DID/key/number without clearing other slots. |
+| A saved assignment is pending | Use Identify pending light for a visible check, or Add light to retry the same assignment. | Resumes one saved DID/key/number without clearing other slots. |
 | You deliberately want to start over | [Clear Pairing](#inspecting-and-clearing-pairing-state) | Clears controller mappings and the key locally; does not start pairing or erase bulb NVRAM. |
 
 #### Factory-new bulbs (never in any app)
 
-1. Press **Pair next bulb** to start the session.
-2. Power-cycle the intended bulb or the shared circuit. All eligible responders are staged by factory DID, not advertiser MAC.
-3. If one eligible DID responds, the controller waits five seconds for others, then automatically reserves and authorizes it. Power only the intended bulb: a second bulb first seen after the grace period cannot prevent automatic claiming.
-4. If multiple DIDs respond during the grace period, read the indexed **Pairing State** list, select the intended 1-based index with `fastcon.select_pairing_candidate`, and press **Pair next bulb** again. Never guess which physical bulb corresponds to a DID.
-5. Eligible independent status under that key at the saved number produces `success` and binds the slot. Without confirmation, the record stays pending: use Retry pending, not a reboot or Clear Pairing.
-6. If the selected bulb's window expires, press **Retry pending** and power-cycle the selected bulb or shared circuit again. The DID remains selected; no re-picking is needed. Repeat the process one bulb at a time. A pending record is not proof SET_KEY reached it; use [Identify](#explicit-per-light-identify-and-visible-confirmation) only after personally seeing the selected light change.
+1. Leave the intended light unplugged. Press **Add light** once, then plug it in as soon as **Pairing State** shows `searching`.
+2. The controller waits five seconds after the first eligible factory identity (DID) appears. A single responder is selected automatically. With multiple responders, use the [selection action](#pair-next-bulb-additive-explicit-owner-session) and press **Add light** again to authorize that selection.
+3. The controller saves the assignment before sending the key. A matching post-write identity or eligible independent status binds the slot and reports `success`. Test the individual light and repeat for the next one.
+4. If the session ends with a pending lamp, press **Identify pending light (turns on)**. It requests about 25% brightness for that one address so you can see a change from the full-brightness pairing probe. Only if you see the intended lamp respond, press **Confirm visible light** within 30 seconds. This saves a manual binding. Set the desired brightness afterward.
+5. If you saw no response, let Identify expire. Press **Add light** and power-cycle that lamp to retry the same pending assignment. Avoid Clear Pairing during a retry.
 
 #### Bulbs already paired to someone's app — two routes
 
@@ -334,13 +321,13 @@ The app **rotates its mesh key on add/room changes** ([AdysTech's protocol refer
 
 **Route B — RE-PAIR the bulb to the controller: replace its saved key.** The same reference (§2.9) describes a short pairing window on **every power-on**. WAKE heard during that window allows a following SET_KEY to replace the saved key. If your bulb has a documented physical reset, that works too; on the reference bulbs there is no such switch, and a plain reboot **without WAKE keeps the old key**.
 
-Keep the app closed, press **Pair next bulb**, then power-cycle the bulb or its shared circuit. A sole responder is automatically selected after the five-second grace period; if multiple respond, select its DID using the indexed action above and press Pair again. This uses the controller's retained shared key instead of the app's key. The boot-window timing still needs field validation; retry the saved target if necessary.
+Keep the app closed, press **Add light**, then power-cycle the bulb or its shared circuit. A sole responder is automatically selected after the five-second grace period; if multiple respond, select its DID using the indexed action above and press Add light again. This uses the controller's retained shared key instead of the app's key. The boot-window timing still needs field validation; retry the saved target if necessary.
 
 ### Physical reclaim of previously keyed lights
 
 A field capture of a previously keyed flood powered on during a pairing session showed factory-identity frames with the factory key tail. Its boot opportunity is short: the observed WAKE burst ended about 7.6 seconds after power-on; this is not a measurement of the exact factory-window duration. A bulb that missed the window sent no further FastCon frames for hours. Outside that boot window, observed keyed bulbs sent only device-key frames, not factory identity frames (manufacturer ID `0xFFF0`). These observations do not establish that all four floods will accept a new key, nor a precise window duration or a model-specific reset procedure. Physical acceptance and individual control remain to be verified on the field model.
 
-Start Pair before power-cycling the intended bulb or shared circuit. A sole responder is automatically selected after five seconds; if multiple respond, select the intended DID explicitly and press Pair again. If the selected DID is missed, Retry pending retains it and guides another power cycle. If no eligible identity appears, the terminal message gives elapsed seconds and WAKE commands scheduled (software requests, not confirmed over-air transmissions). If a model never exposes an eligible identity or does not accept the write, physical reclaim is not demonstrated; repeated passive listening or a plain reboot outside the window cannot recover its unknown key. A known-key backup is the preferred quiet recovery: use [import_mesh](#quiet-transfer-of-an-existing-working-mesh) with the saved key and mappings, without re-keying or lighting the bulbs. No universal physical reset or recovery method is established for unsupported models.
+Press Add light before power-cycling the intended bulb or shared circuit. A sole responder is automatically selected after five seconds; if multiple respond, select the intended DID explicitly and press Add light again. If the selected DID is missed, Add light retries it and guides another power cycle. If no eligible identity appears, the terminal message gives elapsed seconds and WAKE commands scheduled (software requests, not confirmed over-air transmissions). If a model never exposes an eligible identity or does not accept the write, physical reclaim is not demonstrated; repeated passive listening or a plain reboot outside the window cannot recover its unknown key. A known-key backup is the preferred quiet recovery: use [import_mesh](#quiet-transfer-of-an-existing-working-mesh) with the saved key and mappings, without re-keying or lighting the bulbs. No universal physical reset or recovery method is established for unsupported models.
 
 ### Flashing four lights once
 
@@ -425,21 +412,9 @@ Entity IDs may include the ESPHome node name or have been renamed; use the actua
 
 On boot, legacy RECOVERY checkpoints migrate to inactive RETAINED records. Saved FACTORY checkpoints also become inactive: DONE if there are saved records and all are claimed, otherwise RETAINED. All DIDs, numbers, saved keys and pending assignments are preserved. Claimed slots remain usable under a known key, with normal short passive telemetry scans. Boot never resumes SET_KEY, even after a lost confirmation.
 
-Add two template buttons (controller `id` may be supplied as `{id: my_controller}`):
+**Add light** runs `fastcon.pair_next_bulb`. If a pending assignment exists it retries the first pending slot. The separate `fastcon.retry_pending` action remains available for automations. In older diagnostic messages, “Pair” and “Retry pending” both refer to the **Add light** control.
 
-```yaml
-button:
-  - platform: template
-    name: Pair next bulb
-    on_press:
-      - fastcon.pair_next_bulb
-  - platform: template
-    name: Retry pending
-    on_press:
-      - fastcon.retry_pending
-```
-
-Use these buttons on a `mesh_key: auto` controller, as described under [How auto-discovery works](#how-auto-discovery-works). To call selection from Home Assistant, add the following to the existing `api:` configuration (merge it with any existing API settings):
+To call selection from Home Assistant, add the following to the existing `api:` configuration (merge it with any existing API settings):
 
 ```yaml
 api:
@@ -452,16 +427,16 @@ api:
             index: !lambda 'return index;'
 ```
 
-When multiple candidates respond during the five-second grace period, call the resulting ESPHome device action with the 1-based position of the DID in the space-separated Pairing State list (count from the left), then press Pair next bulb. The list is shown while choosing and replaced by the selected DID after selection. An index belongs only to the current session; re-read the list after restarting.
+When multiple candidates respond during the five-second grace period, call the resulting ESPHome device action with the 1-based position of the DID in the space-separated Pairing State list (count from the left), then press Add light. The list is shown while choosing and replaced by the selected DID after selection. An index belongs only to the current session; re-read the list after restarting.
 
-No dynamic select entity is provided. ESPHome sends select options with entity information at subscription; already-connected Home Assistant clients may not see runtime option changes until reconnect. Use Pairing State plus `fastcon.select_pairing_candidate`, then Pair next to confirm.
+No dynamic select entity is provided. ESPHome sends select options with entity information at subscription; already-connected Home Assistant clients may not see runtime option changes until reconnect. Use Pairing State plus `fastcon.select_pairing_candidate`, then Add light to confirm.
 
-1. **Start → power-cycle → stage.** Press Pair next bulb before cycling the shared circuit. The Pairing State sensor lists up to 16 distinct eligible factory DIDs in index order; duplicate advertisements and already-claimed DIDs do not create entries. The advertiser MAC is not the identity.
-2. **Select → confirm.** One responder is automatically selected and authorized five seconds after it is first seen. If another appears during that grace period, select the intended 1-based index and press Pair next bulb. Manual selection before automatic selection remains available. Selection persists the selected DID, slot, number and current key before any SET_KEY. Power only the intended bulb: a later responder cannot undo an automatic claim. Repeat for each bulb.
-3. **Reserve → persist → transmit.** Earlier assignments remain stable. A full pairing-created controller can still list responders; selecting one reports no free slot. SET_KEY uses the selected DID and the existing shared key. Independent status under the saved key and number confirms the assignment; a shared advertiser MAC cannot confirm it.
+1. **Start → power-cycle → stage.** Press Add light before cycling the shared circuit. The Pairing State sensor lists up to 16 distinct eligible factory DIDs in index order; duplicate advertisements and already-claimed DIDs do not create entries. The advertiser MAC is not the identity.
+2. **Select → confirm.** One responder is automatically selected and authorized five seconds after it is first seen. If another appears during that grace period, select the intended 1-based index and press Add light. Manual selection before automatic selection remains available. Selection persists the selected DID, slot, number and current key before any SET_KEY. Power only the intended bulb: a later responder cannot undo an automatic claim. Repeat for each bulb.
+3. **Reserve → persist → transmit.** Earlier assignments remain stable. A full pairing-created controller can still list responders; selecting one reports no free slot. SET_KEY uses the selected DID and the existing shared key. A matching post-write identity or independent status under the saved key and number confirms the assignment. A shared advertiser MAC alone cannot confirm it.
 4. **Bounded lifetime and attempts.** Each action opens a **30-second deadline**, independent of `scan_timeout_s` and never renewed by packets, retries or delayed BLE availability. At most **12 WAKE commands and 3 SET_KEY commands** are scheduled per session, interleaved with saved-key addressed probes and the existing 200 ms passive scan bursts/rests. Each scheduled command also has the transport's bounded raw/start rejection policy; these are software requests, not measured over-air packets. No new provisioning command starts after the deadline; an advertisement already in flight finishes through the existing bounded stop handshake. The RADIO_UNKNOWN interlock blocks session starts, writes and scans; an active session ends on that fault and is not replayed after a late successful stop.
-5. **Timeout and retry.** Expiry without selection does not reserve a DID: restart Pair and power-cycle again. Expiry after selection retains the pending DID and number; press Retry pending and power-cycle the selected bulb. Storage failures report `storage_error` and do not authorize a write.
-6. **Retry pending, never reboot to retry.** Press Retry pending to authorize the first pending slot in slot order (one target per call). It first probes the saved number under the saved key; if already adopted, the matching heartbeat can finish without another SET_KEY. A factory-key SET_KEY is allowed only after that exact saved DID exposes an eligible factory identity during this retry window. Power-cycle that bulb again if necessary. No MAC-triggered repair or key guessing is used by pair-next/retry. Pair next refuses to open a new adoption session while any pending record exists (`pending_retry`), so it cannot duplicate or strand it. Further pending slots require further explicit retries. `no_pending` means there is nothing to resume. Retry of a saved selection can re-send the authorized write to that same selected DID; no re-selection is needed, just as after expiry.
+5. **Timeout and retry.** Expiry without selection does not reserve a DID: restart Add light and power-cycle again. Expiry after selection retains the pending DID and number; press Add light and power-cycle the selected bulb. Storage failures report `storage_error` and do not authorize a write.
+6. **Retry pending.** Press Add light to retry the first pending slot. Only the selected DID can authorize a replacement write during that retry. If the lamp already accepted its assignment, independent status or a visible Identify check can finish the binding. A matching [post-write identity](https://github.com/AdysTech/br-mesh-controller/blob/52daed4/src/MeshController.cpp#L431-L458) is accepted only during the active confirmation scan, with the expected non-forwarded identity header, advertiser, full saved key and assigned number. This is pairing evidence only. It supplies no power or brightness reading. This format has synthetic test coverage and still needs verification on the target floods.
 
 **Clear Pairing stays separate and destructive.** It forgets local mappings and wipes the current key; it does not start any radio provisioning. Back up the key and mappings first. Do not use it to retry an additive enrollment: it discards the saved assignments you are preserving. **Legacy active enumeration** with `fastcon.set_mesh_key` also remains separate (it is **not quiet import**): it clears/re-enumerates addresses 1..16 under the supplied key, never installs a key into bulbs. It is rejected while a pair-next session is active; cancel or wait for its outcome first.
 
@@ -492,11 +467,11 @@ button:
 
 Import sends **zero radio commands**: no group ON, addressed sweep, WAKE or SET_KEY, including with `exit_on_state: true`. Pending old-key commands are discarded **only after the new record saves successfully**. Replacement is rejected during an active advertisement, provisioning or owner session; retry after it is idle. A failed save/sync keeps the old live key, slots and queue usable and restores the old staged preference. Existing passive scans may be torn down safely but never become probes. The key and mappings restore after reboot; there is no automatic import retry or active LISTEN resumption.
 
-If IDs are unknown (empty list or zero entries), import opens a **30-second LISTEN-only** window using passive scan bursts. Only independent status meeting the eligibility rule above can supply a number; the next unknown slot receives it. No number is guessed, and arrival order cannot establish physical identity. `Pairing State` reports `import_listening`, then `import_listen_verified` if independent status was seen or `import_listen_inconclusive` otherwise. A partial verified result does not imply all bulbs were found. Silence is a valid, expected outcome on the field-tested quiet lamps. Known-only imports report `import_saved` and return directly to normal operation. Owners with **no key or mapping information** should instead use **Pair next bulb**, physically power-cycling only the intended light.
+If IDs are unknown (empty list or zero entries), import opens a **30-second LISTEN-only** window using passive scan bursts. Only independent status meeting the eligibility rule above can supply a number; the next unknown slot receives it. No number is guessed, and arrival order cannot establish physical identity. `Pairing State` reports `import_listening`, then `import_listen_verified` if independent status was seen or `import_listen_inconclusive` otherwise. A partial verified result does not imply all bulbs were found. Silence is a valid, expected outcome on the field-tested quiet lamps. Known-only imports report `import_saved` and return directly to normal operation. Owners with **no key or mapping information** should instead use **Add light**, physically power-cycling only the intended light.
 
 ### Explicit per-light Identify and visible confirmation
 
-**Identify WILL TURN ON the selected address at full brightness** (keeping its color). Choose the address deliberately and use an owner-visible warning in the button name. It sends exactly one addressed ON under the current key, independent of `repeat_count`; never group 0, a sweep, WAKE or SET_KEY. There is no automatic restore-OFF command: decide the desired final state yourself after identifying it.
+**The explicit YAML Identify action turns on the selected address at full brightness** (keeping its color). Choose the address deliberately and use an owner-visible warning in the button name. It sends exactly one addressed ON under the current key, independent of `repeat_count`; never group 0, a sweep, WAKE or SET_KEY. There is no automatic restore-OFF command: decide the desired final state yourself after identifying it.
 
 ```yaml
 button:
@@ -525,12 +500,12 @@ The record remains version 1 with unchanged size/offsets: `claimed` adds value *
 
 A version-1 `RECOVERY` checkpoint now migrates to `RETAINED`, an inactive provisioning state. Only the phase changes: the saved key and its known/override flags, slots, light IDs, factory DIDs, advertiser addresses, claimed flags, pending assignments and legacy candidate counter remain intact. No WAKE, SET_KEY, candidate ON or completion group ON is sent, even with `exit_on_state: true`. A failed preference write leaves the in-memory state inactive and retries persistence only; rebooting never resumes the sweep. Already-adopted bulbs are not reset or re-keyed. With a known saved key, their slots remain controllable and short passive heartbeat listening continues.
 
-The owner sees a `Provisioning inactive` warning in the log. `Paired Lights` still lists the same claimed/pending records; `Mesh Key` still shows the known saved key, or `unknown` if unconfirmed. Unclaimed slots remain unlinked/inert. Rebooting a `RETAINED` controller does **not** restart provisioning. Use Pair next bulb for an additional bulb, or Retry pending for a saved assignment; neither rotates the saved key or clears mappings.
+The owner sees a `Provisioning inactive` warning in the log. `Paired Lights` still lists the same claimed/pending records; `Mesh Key` still shows the known saved key, or `unknown` if unconfirmed. Unclaimed slots remain unlinked/inert. Rebooting a `RETAINED` controller does **not** restart provisioning. Use Add light for an additional bulb, or Retry pending for a saved assignment; neither rotates the saved key or clears mappings.
 
 ### Retrying a discovery session
 
-- **New bulb / fresh controller:** Pair next → power-cycle → select the intended indexed DID → Pair next to confirm. Expiry without selection leaves slots untouched; restart when ready.
-- **Pending assignments, including after timeout, cancellation or reboot:** use **Retry pending**, which keeps the saved DID/key/number and all other slots. It never runs automatically. Power-cycle only that target if it no longer responds under the saved key.
+- **New bulb / fresh controller:** Press Add light and plug in a single bulb. For multiple responders, select the intended index and press Add light to confirm. Expiry without selection leaves slots untouched; restart when ready.
+- **Pending assignments, including after timeout, cancellation or reboot:** press **Add light**, which keeps the saved DID/key/number and all other slots. It never runs automatically. Power-cycle only that target if it no longer responds under the saved key.
 - **Retained legacy recovery:** keep the saved mappings and use the same explicit actions. A known-key import or Clear Pairing is still a deliberate mapping-reset operation, not a safe retry for an adopted installation.
 - **Unsuccessful quiet import/LISTEN:** verify the old controller diagnostics and bulb power. An inconclusive LISTEN is not a wrong-key verdict; use explicit per-address Identify and visible confirmation. The legacy `fastcon.set_mesh_key` action actively probes addresses and should not be used for a quiet transfer.
 
@@ -557,7 +532,7 @@ A concrete configuration key seeds the preference when no key has been saved. On
 
 ### Inspecting and clearing pairing state
 
-Discovery builds create four entities automatically (no YAML edits): a diagnostic "Pairing State" text sensor showing the last session outcome and staged factory DID(s), a diagnostic text sensor named "Paired Lights" (mdi:lan-connect) listing each recorded bulb as `light number: factory device identity (claimed, manual, owner import or pending)`, a diagnostic text sensor named "Mesh Key" (mdi:key-variant) showing the shared mesh key as eight lowercase hex characters (or `unknown` while no key is confirmed), and a "Clear Pairing" button (mdi:link-off). The factory identity is displayed in conventional address order, reversing the six bytes recorded in wire order (for example, `E8 70 72 F2 E7 70` displays as `70:e7:f2:72:70:e8`); pairing retains the original wire order. Records without a saved factory identity, including independent-status-only records, show `identity unknown` rather than a BLE advertiser address. The sensors update immediately when the record changes and re-derive on a slow polling fallback.
+Discovery builds create four Configuration buttons and three diagnostic sensors. The sensors include a diagnostic "Pairing State" text sensor showing the last session outcome and staged factory DID(s), a diagnostic text sensor named "Paired Lights" (mdi:lan-connect) listing each recorded bulb as `light number: factory device identity (claimed, manual, owner import or pending)`, a diagnostic text sensor named "Mesh Key" (mdi:key-variant) showing the shared mesh key as eight lowercase hex characters (or `unknown` before the first key is saved). The factory identity is displayed in conventional address order, reversing the six bytes recorded in wire order (for example, `E8 70 72 F2 E7 70` displays as `70:e7:f2:72:70:e8`); pairing retains the original wire order. Records without a saved factory identity, including independent-status-only records, show `identity unknown` rather than a BLE advertiser address. The sensors update immediately when the record changes and re-derive on a slow polling fallback.
 
 Clear is immediate and local, not a two-step confirmation: the actionable **Pairing State** warning is the completed-clear message, which remains visible across reboot until another owner action. After a successful clear, **Mesh Key** reports `unknown`; the transient `Clearing assignments...` message is only an in-progress marker.
 
@@ -585,7 +560,7 @@ Operations are `pair_next`, `retry`, `clear`, `import`, and `identify`. `candida
 | `success`, manual Identify or verified import | `success` |
 | `storage_error`, full attempt counter, owner cancellation | `storage_error`, `counter_full`, `cancelled` respectively |
 | `pending_retry` after another saved pending DID appears | `pending_mismatch` |
-| `Selection unchanged; Retry pending to confirm or Clear Pairing to discard` | `selection_locked` |
+| `Selection unchanged. Use Add light to retry` | `selection_locked` |
 | Invalid, busy or otherwise rejected action | `rejected:<why>` |
 
 At logger level VERBOSE, ESPHome logs published sensor states, including the Mesh Key sensor; at the default INFO level it does not.
@@ -594,43 +569,44 @@ At logger level VERBOSE, ESPHome logs published sensor states, including the Mes
 
 The table lists the **base value**; staged factory DID(s) can follow it in the sensor text. A terminal value stays visible after the operation stops — operational idle does not automatically change it to `idle`. This is not a bulb reachability sensor. Some invalid or out-of-sequence calls are rejected without a new sensor value; a stale value is not evidence that your latest call succeeded.
 
-Terminal sensor changes retain the base text and add a reason suffix: `No bulb found; ...` becomes `No bulb found; ... reason=no_eligible_reply`; `Window expired; press Pair and power-cycle bulbs, then select a DID` adds `reason=missed_deadline` for one candidate or `reason=multiple_awaiting_selection` for multiple candidates; and `Window expired; press Retry pending and power-cycle selected bulb` adds `reason=missed_deadline` when no write was scheduled in this session or `reason=no_confirmation_after_write` after a write. The selected DID and recorded-attempt stage, when present, come before that reason suffix. Identify states are unchanged.
+Terminal sensor changes retain the base text and add a reason suffix: `No bulb found; ...` becomes `No bulb found; ... reason=no_eligible_reply`; `Window expired; press Add light and power-cycle bulbs, then select a DID` adds `reason=missed_deadline` for one candidate or `reason=multiple_awaiting_selection` for multiple candidates; and `Window expired. Use Identify pending light or retry with Add light` adds `reason=missed_deadline` when no write was scheduled in this session or `reason=no_confirmation_after_write` after a write. The selected DID and recorded-attempt stage, when present, come before that reason suffix. Identify states are unchanged.
 
 The stage suffix is `stage=seen` for staged identities, `selected=<DID> stage=reserved` for a persisted selection without recorded attempts, `selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` after recorded attempts, and `success` after independent confirmation. Counts record queued attempts, not delivery; a crash between persistence and queueing may leave the count one ahead. For records predating the counter blob, prior attempts unknown before this firmware.
 
 | Value | Meaning | What to do next |
 | --- | --- | --- |
-| `stage=seen <DID>...` | Appended to an active candidate-list base value; identities are staged, not reserved. | Select an index, then press Pair. |
-| `selected=<DID> stage=reserved` | Appended to a pending assignment's base value; no attempt is recorded by this firmware. | Follow the base value: press Pair if selected, or Retry pending after expiry. |
+| `stage=seen <DID>...` | Appended to an active candidate-list base value; identities are staged, not reserved. | Select an index, then press Add light. |
+| `selected=<DID> stage=reserved` | Appended to a pending assignment's base value; no attempt is recorded by this firmware. | Follow the base value: press Add light if selected, or Add light after expiry. |
 | `selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` | Appended to a pending assignment's base value after N recorded queue attempts. | Wait for independent confirmation; if inconclusive, Retry pending and power-cycle the selected bulb. |
-| `Selection unchanged; Retry pending to confirm or Clear Pairing to discard selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` | The selection remains reserved after an invalid change; attempts do not prove delivery. | Retry the selected target or back up and clear mappings. |
+| `Selection unchanged. Use Add light to retry selected=<DID> stage=write attempted; SET_KEY recorded <N> time(s) with this firmware` | The selection remains reserved after an invalid change; attempts do not prove delivery. | Retry the selected target or back up and clear mappings. |
 | `Attempt counter full; clear pairing after backup` | The per-slot counter cannot represent another attempt. | Back up mappings and key before clearing assignments. |
 | `idle` | Initial owner-session state. | Choose your onboarding path. |
 | `Assignments and key cleared; restore from backup` | Clear completed locally; no pairing session started. | Restore the key and mappings from a secure backup. |
 | `Assignments cleared; key retained. Back up; restore with import_mesh` | A clear performed by older firmware retained the key. | Back up the key before clearing again or restoring mappings. |
-| `searching` | A Pair next session is looking for eligible factory DIDs. | Power-cycle the intended bulb or shared circuit. |
-| `Select index; then press Pair` | Eligible DIDs are listed in 1-based order. | A singleton is selected automatically after five seconds; for multiple candidates, select an index then press Pair. |
+| `searching` | An Add light session is looking for eligible factory DIDs. | Power-cycle the intended bulb or shared circuit. |
+| `One light found, checking for others` | One eligible DID was seen. | Wait five seconds for automatic selection. |
+| `Select index; then press Add light` | Eligible DIDs are listed in 1-based order. | A singleton is selected automatically after five seconds; for multiple candidates, select an index then press Add light. |
 | `Slots limited; select index` | Responders exceed free slots. | Select an intended DID; preserve existing mappings. |
-| `Selected; press Pair` | The displayed selected DID is durably pending. | Press Pair to authorize its write. |
-| `Select a listed DID, then press Pair` | Pair was pressed with one or more candidates and no selection. | Select by index, then press Pair. |
+| `Selected; press Add light` | The displayed selected DID is durably pending. | Press Add light to authorize its write. |
+| `Select a listed DID, then press Add light` | Pair was pressed with one or more candidates and no selection. | Select by index, then press Add light. |
 | `No free slot; back up and review mappings` | Selection could not reserve capacity. | Back up mappings before clearing or adjusting capacity. |
-| `Invalid index; select then Pair` | The requested index is invalid; any unconfirmed selection was removed. | Select a current listed DID, then press Pair. |
-| `Stale index; restart Pair` | No selection session is available, or the window expired. | Restart and use the current list. |
-| `Selection unchanged; Retry pending to confirm or Clear Pairing to discard` | An invalid selection request arrived after authorization; the saved assignment is unchanged and the active session was stopped. | Retry the saved target, or back up and clear the local mappings and key. |
+| `Invalid index; select then Add light` | The requested index is invalid; any unconfirmed selection was removed. | Select a current listed DID, then press Add light. |
+| `Stale index; restart Add light` | No selection session is available, or the window expired. | Restart and use the current list. |
+| `Selection unchanged. Use Add light to retry` | An invalid selection request arrived after authorization; the saved assignment is unchanged and the active session was stopped. | Retry the saved target, or back up and clear the local mappings and key. |
 | `stale selection; power-cycle the selected bulb` | Other DIDs appeared during retry, but the saved target has not appeared. | Power-cycle the selected bulb. |
 | `Selected bulb seen; wait for pairing` | The selected target has appeared during retry. | Wait for confirmation. |
-| `Too many candidates; power fewer bulbs and press Pair again` | More than 16 unique candidates responded. | Reduce responders and restart. |
-| `Window expired; press Pair and power-cycle bulbs, then select a DID` | No target was selected before expiry. | Restart Pair, then select. |
-| `Window expired; press Retry pending and power-cycle selected bulb` | The selected target remains pending. | Retry and power-cycle it. |
-| `Selection retained; press Retry pending and power-cycle selected bulb` | A pending selection was restored. | Retry and power-cycle it. |
+| `Too many candidates; power fewer bulbs and press Add light again` | More than 16 unique candidates responded. | Reduce responders and restart. |
+| `Window expired; press Add light and power-cycle bulbs, then select a DID` | No target was selected before expiry. | Restart Pair, then select. |
+| `Window expired. Use Identify pending light or retry with Add light` | The selected target remains pending. | Retry and power-cycle it. |
+| `Selection retained. Use Identify pending light or retry with Add light` | A pending selection was restored. | Retry and power-cycle it. |
 | `Retry active; power-cycle selected bulb` | A retry window is open. | Power-cycle the selected bulb. |
-| `No bulb found; <seconds> s, <count> WAKE scheduled; press Pair and power-cycle bulbs` | No eligible DID appeared; counts are software requests, not confirmed transmissions. | Restart Pair and power-cycle. |
+| `No bulb found; <seconds> s, <count> WAKE scheduled. Press Add light and power-cycle bulbs` | No eligible DID appeared; counts are software requests, not confirmed transmissions. | Restart Pair and power-cycle. |
 | `pairing` | You confirmed one DID and its pending slot/number is saved. Keying/probing is authorized within the remaining session. | Wait for `success` or a terminal outcome; another Pair next press cancels. |
-| `success` | Eligible independent status confirmed the saved key/number and the slot was bound. | Use the light or start Pair next for another bulb. |
+| `success` | A matching post-write identity or eligible independent status confirmed the assignment and the slot was bound. | Use the light or press Add light for another bulb. |
 | `cancelled` | You cancelled before any target was staged; records are unchanged. | Start again when ready. |
-| `cancelled_pending` | You cancelled a confirmed Pair next/retry session; its pending record is retained. | Use Retry pending, not Clear Pairing, to continue. |
-| `pending_retry` | A pending assignment needs explicit retry; new enrollment is refused. Also reported for pending records restored at boot. | Press Retry pending for the first pending slot in slot order. |
-| `no_pending` | Retry pending found no saved unconfirmed assignment. | Use Pair next for a new bulb. |
+| `cancelled_pending` | You cancelled a confirmed Pair next/retry session; its pending record is retained. | Use Add light to retry. |
+| `pending_retry` | A pending assignment needs explicit retry; new enrollment is refused. Also reported for pending records restored at boot. | Press Add light for the first pending slot in slot order. |
+| `no_pending` | Retry pending found no saved unconfirmed assignment. | Use Add light for a new bulb. |
 | `full` | An imported mapping fills all slots; no WAKE was sent. | Back up and review mappings and capacity. |
 | Session-specific busy message | Another owner or legacy session is active, or the radio is still stopping. | Follow the action named in the message. |
 | `storage_error` | A required preference save/sync failed; the requested step was not completed. | Inspect logs/storage, preserve existing diagnostics and retry deliberately after the fault is resolved. |
@@ -642,7 +618,7 @@ The stage suffix is `stage=seen` for staged identities, `selected=<DID> stage=re
 | `import_listening` | An import with unknown slots is in its 30-second passive LISTEN window. | Wait; no probe or key-guessing command will be sent. |
 | `import_listen_verified` | LISTEN saw eligible independent status under the imported key. Available unknown slots may have been filled. | Inspect Paired Lights; this does not mean every bulb was found or physically identified. |
 | `import_listen_inconclusive` | LISTEN ended without eligible independent status; the imported key/mappings remain saved. | Silence is not a wrong-key verdict. Verify your source key/numbers or deliberately Identify one address. |
-| `identify_will_light_selected_address` | Identify has reserved/found the selected number and queued one full-brightness addressed ON. This is intent, not delivery confirmation. | Observe the physical bulb; confirm that same address within 30 seconds only if you saw the intended result. |
+| `identify_will_light_selected_address` | Identify queued an addressed ON at about 25% for the pending button or full brightness for the YAML action. This is intent, not delivery confirmation. | Observe the physical bulb; confirm that same address within 30 seconds only if you saw the intended result. |
 | `identify_manual` | Your visible-result confirmation was saved as MANUAL; the confirmation action sent nothing. | Use the binding; set the desired final light state yourself. |
 | `identify_verified` | Eligible independent status confirmed the selected number under the current key. | Use the binding; this remains protocol evidence, not cryptographic authentication. |
 | `identify_inconclusive` | Identify's window ended without visible or independent-status confirmation; a new reservation remains pending. | Check key/number and the physical result, then deliberately Identify again if appropriate. |

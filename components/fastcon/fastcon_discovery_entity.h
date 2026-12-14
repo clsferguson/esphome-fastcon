@@ -15,6 +15,9 @@ namespace esphome
     {
         class FastconController;
 
+        static constexpr char PAIRING_SELECTION_TIMEOUT[] =
+            "Window expired; press Add light and power-cycle bulbs, then select a DID";
+
         // Record changes push the sensors immediately through the controller's
         // save hook; this re-derivation is only the slow fallback.
         static constexpr uint32_t FASTCON_ENTITY_POLL_MS = 60000;
@@ -65,16 +68,37 @@ namespace esphome
             bool published_{false};
         };
 
-        /// Empties the discovery record (memory and preference) and re-enters
-        /// discovery. A configured runtime-override key is kept and re-enumerated.
-        class FastconClearPairingButton : public button::Button
+        class FastconDiscoveryButton : public button::Button
         {
         public:
             void set_controller(FastconController *controller) { this->controller_ = controller; }
 
         protected:
-            void press_action() override;
             FastconController *controller_{nullptr};
+        };
+
+        class FastconAddLightButton : public FastconDiscoveryButton
+        {
+        protected:
+            void press_action() override;
+        };
+
+        class FastconIdentifyPendingButton : public FastconDiscoveryButton
+        {
+        protected:
+            void press_action() override;
+        };
+
+        class FastconConfirmPendingButton : public FastconDiscoveryButton
+        {
+        protected:
+            void press_action() override;
+        };
+
+        class FastconClearPairingButton : public FastconDiscoveryButton
+        {
+        protected:
+            void press_action() override;
         };
     } // namespace fastcon
 } // namespace esphome

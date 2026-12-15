@@ -966,6 +966,7 @@ namespace esphome
         {
             if (!this->key_sweep_active_)
                 return;
+            this->key_sweep_end_scan_();
             this->key_sweep_restore_key_();
             this->key_sweep_active_ = false;
             this->clear_queue_for_key_change_();
@@ -1027,6 +1028,29 @@ namespace esphome
                 // Advance only once the probe has finished broadcasting.
                 if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
                     return;
+#ifdef USE_FASTCON_DISCOVERY
+                // discovery_loop_ is parked while the sweep runs and is the only
+                // other driver of the scanner, so the sweep must open its own
+                // listen window or heartbeats are never received.
+                if (this->tracker_ != nullptr)
+                {
+                    if (!this->key_sweep_scanning_)
+                    {
+                        this->key_sweep_round_at_ = now;
+                        this->scan_finished_ = false;
+                        this->scan_started_ = false;
+                        this->tracker_->start_scan();
+                        this->key_sweep_scanning_ = true;
+                    }
+                    else if (this->scan_finished_ || now - this->key_sweep_round_at_ >= KEY_SWEEP_LISTEN_MS)
+                    {
+                        this->tracker_->stop_scan();
+                        this->key_sweep_scanning_ = false;
+                    }
+                    if (this->key_sweep_scanning_)
+                        return;
+                }
+#endif
                 if (now - this->key_sweep_round_at_ < KEY_SWEEP_LISTEN_MS)
                     return;
                 if (!this->key_sweep_wake_round_)
@@ -1061,6 +1085,7 @@ namespace esphome
 
         void FastconController::key_sweep_adopt_()
         {
+            this->key_sweep_end_scan_();
             // mesh_key_ already holds the recovered candidate key.
             this->discovery_.key = this->mesh_key_;
             this->discovery_.key_known = 1;
@@ -1080,6 +1105,7 @@ namespace esphome
 
         void FastconController::key_sweep_finish_not_found_()
         {
+            this->key_sweep_end_scan_();
             this->key_sweep_restore_key_();
             this->discovery_.candidate = 0;
             if (!this->save_discovery_())
@@ -1094,6 +1120,17 @@ namespace esphome
         void FastconController::key_sweep_restore_key_()
         {
             this->mesh_key_ = this->key_sweep_saved_key_;
+        }
+
+        void FastconController::key_sweep_end_scan_()
+        {
+#ifdef USE_FASTCON_DISCOVERY
+            if (this->tracker_ != nullptr && this->key_sweep_scanning_)
+            {
+                this->tracker_->stop_scan();
+                this->key_sweep_scanning_ = false;
+            }
+#endif
         }
     } // namespace fastcon
 } // namespace esphome

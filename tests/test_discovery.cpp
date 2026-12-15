@@ -52,6 +52,7 @@ public:
     using FastconController::key_sweep_wake_sent_;
     using FastconController::key_sweep_wake_round_;
     using FastconController::key_sweep_heartbeat_;
+    using FastconController::key_sweep_scanning_;
     using FastconController::key_sweep_phase_;
     using FastconController::KeySweepPhase;
     using FastconController::key_sweep_loop_;
@@ -5073,6 +5074,76 @@ static void test_key_sweep_complete()
     assert(stored.candidate == 0);
 }
 
+// The sweep skips discovery_loop_, the only other driver of the scanner, so
+// it must open its own scan window during LISTEN or heartbeats are never
+// received (continuous scan is off in a non-discovery YAML).
+static void test_key_sweep_scans()
+{
+    TestController c;
+    c.set_preference_key(1);
+    DiscoveryRecord r{};
+    r.version = 1;
+    r.candidate = 1;
+    r.key = app_mesh_key(1234);
+    r.key_known = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&r));
+    c.set_mesh_key(app_mesh_key(1234));
+    esp32_ble_tracker::ESP32BLETracker tracker;
+    c.set_discovery(&tracker, 4, 30);
+    c.setup();
+    assert(c.discovery_.candidate == 1);
+    assert(c.start_key_sweep());
+
+    // Candidate 1 % 4 == 1: an all-bulbs ON probe, no WAKE round.
+    sweep_send_round(c);
+    assert(c.key_sweep_phase_ == TestController::KeySweepPhase::LISTEN);
+    assert(tracker.starts == 0);
+
+    // Probe finished broadcasting: the sweep opens its own scan window.
+    c.adv_state_ = TestController::AdvertiseState::IDLE;
+    c.clear_queue();
+    c.key_sweep_loop_(test_now);
+    assert(tracker.starts == 1);
+    assert(c.key_sweep_scanning_);
+
+    // A heartbeat under the candidate key is adopted and stops the scan.
+    receive(c, state_heartbeat(app_mesh_key(1), 2, 0xff));
+    assert(c.key_sweep_heartbeat_);
+    c.key_sweep_loop_(test_now);
+    assert(!c.key_sweep_active_);
+    assert(c.mesh_key_ == app_mesh_key(1));
+    assert(tracker.stops == 1);
+    assert(!c.key_sweep_scanning_);
+
+    // Without a heartbeat, the window elapses: scan stops, candidate advances.
+    DiscoveryRecord r2{};
+    r2.version = 1;
+    r2.candidate = 3;
+    r2.key = app_mesh_key(1234);
+    r2.key_known = 1;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&r2));
+    TestController c2;
+    c2.set_preference_key(1);
+    c2.set_mesh_key(app_mesh_key(1234));
+    esp32_ble_tracker::ESP32BLETracker tracker2;
+    c2.set_discovery(&tracker2, 4, 30);
+    c2.setup();
+    assert(c2.discovery_.candidate == 3);
+    assert(c2.start_key_sweep());
+    sweep_send_round(c2);
+    assert(!c2.key_sweep_wake_round_);
+    c2.adv_state_ = TestController::AdvertiseState::IDLE;
+    c2.clear_queue();
+    c2.key_sweep_loop_(test_now);
+    assert(tracker2.starts == 1);
+    test_now += c.KEY_SWEEP_LISTEN_MS + 5;
+    c2.key_sweep_loop_(test_now);
+    assert(tracker2.stops == 1);
+    assert(!c2.key_sweep_scanning_);
+    assert(c2.key_sweep_candidate_ == 4);
+    assert(c2.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1) test_late_plug_in_and_identity();
@@ -5080,10 +5151,11 @@ int main(int argc, char **argv)
     if (argc == 1) { test_add_generates_shared_key_after_clear(); test_add_preserves_manual_key_after_clear(); }
     if (argc > 1 && std::string(argv[1]) == "add-generates-key") { test_add_generates_shared_key_after_clear(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "add-manual-key") { test_add_preserves_manual_key_after_clear(); return 0; }
-    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_key_sweep(); test_key_sweep_checkpoint_complete(); test_key_sweep_complete(); test_import_foreign_key_warning(); }
+    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_key_sweep(); test_key_sweep_checkpoint_complete(); test_key_sweep_complete(); test_key_sweep_scans(); test_import_foreign_key_warning(); }
     if (argc > 1 && std::string(argv[1]) == "key-sweep") { test_key_sweep(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-sweep-checkpoint") { test_key_sweep_checkpoint_complete(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-sweep-complete") { test_key_sweep_complete(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "key-sweep-scans") { test_key_sweep_scans(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "saved-key-wins") { test_saved_key_wins_over_new_config(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "config-key-persistence") { test_config_key_persistence(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-space-runtime") { test_key_space_runtime(); return 0; }

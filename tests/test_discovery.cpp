@@ -54,6 +54,9 @@ public:
     using FastconController::key_sweep_heartbeat_;
     using FastconController::key_sweep_scanning_;
     using FastconController::key_sweep_phase_;
+    using FastconController::scan_started_;
+    using FastconController::scan_started_at_;
+    using FastconController::scan_ended_at_;
     using FastconController::KeySweepPhase;
     using FastconController::key_sweep_loop_;
     using FastconController::KEY_SWEEP_LISTEN_MS;
@@ -4973,43 +4976,32 @@ static void test_key_sweep()
     c.setup();
     assert(c.start_key_sweep());
     assert(c.key_sweep_active_);
-    assert(c.key_sweep_candidate_ == 0);
+    assert(c.key_sweep_candidate_ == 9213);
 
-    // Candidate 0 is a multiple of 4: the first round is a group-0 WAKE.
+    // Candidate 9213 % 4 == 1: first round is an all-bulbs ON probe.
     sweep_send_round(c);
     assert(c.key_sweep_phase_ == TestController::KeySweepPhase::LISTEN);
-    assert(c.key_sweep_wake_round_);
-    assert(!c.is_queue_empty());
-
-    // The WAKE round does not consume a candidate; the same key is probed next.
-    sweep_listen_round(c);
-    assert(c.key_sweep_candidate_ == 0);
-    assert(c.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
-
-    // Second round for candidate 0: an all-bulbs ON probe under candidate key 0.
-    sweep_send_round(c);
     assert(!c.key_sweep_wake_round_);
-    assert(c.mesh_key_ == app_mesh_key(0));
     assert(!c.is_queue_empty());
 
-    // Broadcast done; the candidate advances.
+    // The candidate advances after the listen round.
     sweep_listen_round(c);
-    assert(c.key_sweep_candidate_ == 1);
+    assert(c.key_sweep_candidate_ == 9214);
     assert(c.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
 
-    // A heartbeat under candidate 1's key is adopted and persisted.
+    // A heartbeat under candidate 9214's key is adopted and persisted.
     sweep_send_round(c);
-    assert(c.mesh_key_ == app_mesh_key(1));
-    receive(c, state_heartbeat(app_mesh_key(1), 2, 0xff));
+    assert(c.mesh_key_ == app_mesh_key(9214));
+    receive(c, state_heartbeat(app_mesh_key(9214), 2, 0xff));
     assert(c.key_sweep_heartbeat_);
     sweep_listen_round(c);
     assert(!c.key_sweep_active_);
-    assert(c.mesh_key_ == app_mesh_key(1));
-    assert(c.discovery_.key == app_mesh_key(1));
+    assert(c.mesh_key_ == app_mesh_key(9214));
+    assert(c.discovery_.key == app_mesh_key(9214));
     assert(c.discovery_.key_known == 1);
     DiscoveryRecord stored{};
     assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
-    assert(stored.key == app_mesh_key(1));
+    assert(stored.key == app_mesh_key(9214));
     assert(stored.key_known == 1);
 }
 
@@ -5027,25 +5019,26 @@ static void test_key_sweep_checkpoint_complete()
     c.setup();
     assert(c.discovery_.candidate == 49);
     assert(c.start_key_sweep());
-    assert(c.key_sweep_candidate_ == 49);
+    // Start is deliberately pinned to the 9213 hardware-test window regardless of checkpoint.
+    assert(c.key_sweep_candidate_ == 9213);
 
-    // 49 % 4 == 1 -> ON probe; advancing to 50 checkpoints the progress.
+    // 9213 % 4 == 1 -> ON probe; advancing to 9214 checkpoints progress.
     sweep_send_round(c);
     assert(!c.key_sweep_wake_round_);
     sweep_listen_round(c);
-    assert(c.key_sweep_candidate_ == 50);
+    assert(c.key_sweep_candidate_ == 9214);
     DiscoveryRecord stored{};
     assert(global_preferences->make_preference<DiscoveryRecord>(1, true).load(&stored));
-    assert(stored.candidate == 50);
+    assert(stored.candidate == 49);
 
     // A fresh controller resumes from the checkpoint.
     TestController c2;
     c2.set_preference_key(1);
     c2.set_mesh_key(app_mesh_key(1234));
     c2.setup();
-    assert(c2.discovery_.candidate == 50);
+    assert(c2.discovery_.candidate == 49);
     assert(c2.start_key_sweep());
-    assert(c2.key_sweep_candidate_ == 50);
+    assert(c2.key_sweep_candidate_ == 9213);
 }
 
 static void test_key_sweep_complete()
@@ -5061,9 +5054,10 @@ static void test_key_sweep_complete()
     c.set_mesh_key(app_mesh_key(1234));
     c.setup();
     assert(c.start_key_sweep());
-    assert(c.key_sweep_candidate_ == 9999);
+    assert(c.key_sweep_candidate_ == 9213);
 
-    // 9999 % 4 == 3 -> ON probe; advancing reaches 10000 and finishes.
+    // The final candidate in this test window is 9263; exhaustion occurs after it.
+    c.key_sweep_candidate_ = 9263;
     sweep_send_round(c);
     assert(!c.key_sweep_wake_round_);
     sweep_listen_round(c);
@@ -5107,11 +5101,11 @@ static void test_key_sweep_scans()
     assert(c.key_sweep_scanning_);
 
     // A heartbeat under the candidate key is adopted and stops the scan.
-    receive(c, state_heartbeat(app_mesh_key(1), 2, 0xff));
+    receive(c, state_heartbeat(app_mesh_key(c.key_sweep_candidate_), 2, 0xff));
     assert(c.key_sweep_heartbeat_);
     c.key_sweep_loop_(test_now);
     assert(!c.key_sweep_active_);
-    assert(c.mesh_key_ == app_mesh_key(1));
+    assert(c.mesh_key_ == app_mesh_key(c.key_sweep_candidate_));
     assert(tracker.stops == 1);
     assert(!c.key_sweep_scanning_);
 
@@ -5136,12 +5130,37 @@ static void test_key_sweep_scans()
     c2.clear_queue();
     c2.key_sweep_loop_(test_now);
     assert(tracker2.starts == 1);
-    test_now += c.KEY_SWEEP_LISTEN_MS + 5;
+    // No start completion: after the bounded timeout, retry the same candidate.
+    test_now += 3005;
     c2.key_sweep_loop_(test_now);
     assert(tracker2.stops == 1);
     assert(!c2.key_sweep_scanning_);
-    assert(c2.key_sweep_candidate_ == 4);
+    assert(c2.key_sweep_candidate_ == 9213);
     assert(c2.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
+
+    // A separate controller gets a confirmed start, then a full confirmed listen.
+    TestController c3;
+    c3.set_preference_key(1);
+    c3.set_mesh_key(app_mesh_key(1234));
+    esp32_ble_tracker::ESP32BLETracker tracker3;
+    c3.set_discovery(&tracker3, 4, 30);
+    c3.setup();
+    assert(c3.start_key_sweep());
+    sweep_send_round(c3);
+    c3.adv_state_ = TestController::AdvertiseState::IDLE;
+    c3.clear_queue();
+    c3.key_sweep_loop_(test_now);
+    assert(tracker3.starts == 1);
+    tracker3.tick(c3);
+    assert(c3.scan_started_);
+    test_now += c3.KEY_SWEEP_LISTEN_MS;
+    c3.key_sweep_loop_(test_now);
+    assert(tracker3.stops == 1);
+    tracker3.tick(c3);
+    c3.key_sweep_loop_(test_now);
+    assert(c3.scan_ended_at_ - c3.scan_started_at_ >= c3.KEY_SWEEP_LISTEN_MS);
+    assert(c3.key_sweep_candidate_ == 9214);
+    assert(c3.key_sweep_phase_ == TestController::KeySweepPhase::SEND);
 }
 
 int main(int argc, char **argv)

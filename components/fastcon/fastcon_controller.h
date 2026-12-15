@@ -384,6 +384,7 @@ namespace esphome
             bool key_sweep_wake_sent_{false};
             bool key_sweep_wake_round_{false};
             bool key_sweep_heartbeat_{false};
+            bool key_sweep_scanning_{false};
             uint32_t key_sweep_round_at_{0};
             uint8_t key_sweep_sequence_{1};
             std::array<uint8_t, 4> key_sweep_saved_key_{};
@@ -399,6 +400,7 @@ namespace esphome
             void key_sweep_adopt_();
             void key_sweep_finish_not_found_();
             void key_sweep_restore_key_();
+            void key_sweep_end_scan_();
 
             uint16_t adv_interval_min_{0x20};
             uint16_t adv_interval_max_{0x40};

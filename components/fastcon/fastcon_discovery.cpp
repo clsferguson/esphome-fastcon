@@ -1325,7 +1325,19 @@ namespace esphome
                 }
                 uint8_t id = 0;
                 const auto &key = this->mesh_key_;
-                if (!decode_heartbeat(frame, key, id))
+                // The manual key sweep keeps the permissive legacy heartbeat
+                // eligibility so a bulb reply is never dropped mid-recovery.
+                // Every other path (factory, enumerate, import, claim) keeps the
+                // strict independent-status eligibility.
+                bool heartbeat_ok;
+                if (this->key_sweep_active_)
+                    heartbeat_ok = decode_heartbeat(frame, key, id);
+                else
+                {
+                    uint8_t hb_state = 0;
+                    heartbeat_ok = decode_heartbeat_state(frame, key, id, hb_state);
+                }
+                if (!heartbeat_ok)
                     continue;
                 handled = true;
                 if (this->key_sweep_active_)

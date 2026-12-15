@@ -341,7 +341,7 @@ namespace esphome
                 break;
 #ifdef USE_FASTCON_DISCOVERY
             case ESP_GAP_BLE_SCAN_START_COMPLETE_EVT:
-                if (this->tracker_ != nullptr && this->discovery_io_ == DiscoveryIO::SCAN)
+                if (this->tracker_ != nullptr && (this->key_sweep_active_ || this->discovery_io_ == DiscoveryIO::SCAN))
                 {
                     if (param->scan_start_cmpl.status == ESP_BT_STATUS_SUCCESS)
                     {
@@ -1037,24 +1037,52 @@ namespace esphome
                 {
                     if (!this->key_sweep_scanning_)
                     {
-                        this->key_sweep_round_at_ = now;
-                        this->scan_finished_ = false;
-                        this->scan_started_ = false;
-                        this->tracker_->start_scan();
-                        this->key_sweep_scanning_ = true;
+                        if (this->scan_started_)
+                        {
+                            // This candidate's scan was already started. Wait for
+                            // scan-end completion; once finished, fall through to
+                            // the acceptance check below instead of restarting it.
+                            if (!this->scan_finished_)
+                                return;
+                        }
+                        else
+                        {
+                            this->key_sweep_round_at_ = now;
+                            this->scan_finished_ = false;
+                            this->scan_started_ = false;
+                            this->tracker_->start_scan();
+                            this->key_sweep_scanning_ = true;
+                            return;
+                        }
                     }
-                    else if (this->scan_finished_ || now - this->key_sweep_round_at_ >= KEY_SWEEP_LISTEN_MS)
+                    else if (!this->scan_started_ && now - this->key_sweep_round_at_ >= 3000)
+                    {
+                        this->tracker_->stop_scan();
+                        this->key_sweep_scanning_ = false;
+                        this->key_sweep_phase_ = KeySweepPhase::SEND;
+                        return;
+                    }
+                    else if (this->scan_finished_ ||
+                             (this->scan_started_ && now - this->scan_started_at_ >= KEY_SWEEP_LISTEN_MS))
                     {
                         this->tracker_->stop_scan();
                         this->key_sweep_scanning_ = false;
                     }
-                    if (this->key_sweep_scanning_)
+                    if (this->key_sweep_scanning_ || !this->scan_finished_)
                         return;
                 }
 #endif
                 if (now - this->key_sweep_round_at_ < KEY_SWEEP_LISTEN_MS)
                     return;
-                if (!this->key_sweep_wake_round_)
+#ifdef USE_FASTCON_DISCOVERY
+                bool listen_confirmed = this->tracker_ == nullptr ||
+                    (this->scan_started_ && this->scan_finished_ &&
+                     this->scan_ended_at_ - this->scan_started_at_ >= KEY_SWEEP_LISTEN_MS);
+#else
+                bool listen_confirmed = true;
+#endif
+                if (listen_confirmed && now - this->key_sweep_round_at_ >= KEY_SWEEP_LISTEN_MS &&
+                    !this->key_sweep_wake_round_)
                 {
                     this->key_sweep_candidate_++;
                     this->key_sweep_wake_sent_ = false;
@@ -1075,6 +1103,13 @@ namespace esphome
                         return;
                     }
                 }
+#ifdef USE_FASTCON_DISCOVERY
+                // Clear the finished window so the next candidate opens a fresh
+                // scan instead of re-entering the completed one.
+                this->scan_started_ = false;
+                this->scan_finished_ = false;
+                this->scan_ended_at_ = 0;
+#endif
                 this->key_sweep_phase_ = KeySweepPhase::SEND;
                 break;
             }

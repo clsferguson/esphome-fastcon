@@ -12,6 +12,7 @@
 #if defined(USE_FASTCON_DISCOVERY) || defined(USE_ESP32_BLE_TRACKER)
 #include <esp_bt_device.h>
 #endif
+#include "esp_system.h"
 
 namespace esphome
 {
@@ -1211,6 +1212,7 @@ namespace esphome
             this->reclaim_active_ = true;
             this->reclaim_count_ = 0;
             this->reclaim_started_ = millis();
+            ESP_LOGI(TAG, "Reclaim start: free heap %u bytes", (unsigned)esp_get_free_heap_size());
             this->reclaim_phase_ = ReclaimPhase::ADV;
             this->reclaim_sequence_ = 1;
             this->reclaim_scanning_ = false;
@@ -1250,6 +1252,8 @@ namespace esphome
                 return;
             if (now - this->reclaim_started_ >= RECLAIM_WINDOW_MS)
             {
+                ESP_LOGI(TAG, "Reclaim window end: free heap %u bytes, %u identities caught",
+                         (unsigned)esp_get_free_heap_size(), (unsigned)this->reclaim_count_);
                 // Let the radio settle before processing so mesh_key_ is not
                 // swapped under an in-progress command.
                 if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())

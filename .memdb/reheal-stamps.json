@@ -1,0 +1,15 @@
+{
+  "esphome-fastcon": {
+    "head_sha": "",
+    "probe_revision": "",
+    "attempted_at": "",
+    "post_valid_symbols": 0,
+    "mutation_generation": 1,
+    "clean_generation": 0,
+    "symbol_generation": 1,
+    "ignore_source_revision": {
+      "nonce": "31059bfc-4b0f-4cb3-90ee-3a08f40315a6",
+      "through_mutation": 1
+    }
+  }
+}

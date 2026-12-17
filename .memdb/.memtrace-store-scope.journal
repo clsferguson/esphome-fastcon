@@ -1,0 +1,1 @@
+{"ts":1796061102985,"pid":657511,"ppid":657495,"argv":["/home/cory/.local/lib/node_modules/memtrace/node_modules/@memtrace/linux-x64-noavx2/bin/memtrace","mcp"],"cwd":"/home/cory/.hermes/cache/scratch/fastcon-fix","workspace_root_env":null,"source":{"kind":"folder"},"before_ids":[],"after_ids":["esphome-fastcon"]}

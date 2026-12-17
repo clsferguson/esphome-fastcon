@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "members": [
+    {
+      "repo_id": "esphome-fastcon",
+      "path": "/home/cory/codeprojects/esphome-fastcon"
+    }
+  ],
+  "scope_source": {
+    "kind": "folder"
+  },
+  "published_by": {
+    "pid": 657511,
+    "command": "mcp",
+    "at_epoch_ms": 1796061102970
+  }
+}

@@ -30,6 +30,7 @@ def auto_load(config):
 AUTO_LOAD = auto_load
 
 CONF_MESH_KEY = "mesh_key"
+CONF_QR_IMPORT = "import"
 CONF_DISCOVERY = "discovery"
 CONF_MAX_LIGHTS = "max_lights"
 CONF_SCAN_TIMEOUT_S = "scan_timeout_s"
@@ -225,6 +226,7 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.GenerateID(esp32_ble.CONF_BLE_ID): cv.use_id(esp32_ble.ESP32BLE),
             cv.Optional(CONF_MESH_KEY, default="auto"): _sensitive(validate_mesh_key),
+            cv.Optional(CONF_QR_IMPORT): cv.string,
             cv.Optional(CONF_DISCOVERY): DISCOVERY_SCHEMA,
             # Advertising TX power in dBm. Left at the Bluetooth stack's default unless set.
             cv.Optional(CONF_TX_POWER): cv.enum(TX_POWER_LEVELS, int=True),
@@ -342,8 +344,21 @@ async def to_code(config):
                 var, {esp32_ble_tracker.CONF_ESP32_BLE_ID: tracker[CONF_ID]}
             )
         mesh_key = int(str(config[CONF_MESH_KEY]), 16)
-        key_bytes = [(mesh_key >> (i * 8)) & 0xFF for i in range(3, -1, -1)]
+        key_bytes = [(mesh_key >> (i * 8)) & 255 for i in range(3, -1, -1)]
         cg.add(var.set_mesh_key(key_bytes))
+
+    # QR import: the share-code plaintext is "<json>;<keyhex>". The key after the
+    # final ';' is the app mesh key. Supplying it here keeps mesh_key: auto while
+    # still letting the controller talk to already-paired (silent) bulbs.
+    if CONF_QR_IMPORT in config:
+        import_str = config[CONF_QR_IMPORT]
+        sep = import_str.rfind(";")
+        key_hex = import_str[sep + 1:].strip() if sep >= 0 else import_str.strip()
+        if len(key_hex) != 8:
+            raise cv.Invalid(f"fastcon import: expected 8-hex mesh key after ';', got {key_hex!r}")
+        ik = int(key_hex, 16)
+        ikey_bytes = [(ik >> (i * 8)) & 255 for i in range(3, -1, -1)]
+        cg.add(var.set_mesh_key(ikey_bytes))
 
     if config[CONF_ADV_INTERVAL_MAX] < config[CONF_ADV_INTERVAL_MIN]:
         raise cv.Invalid(

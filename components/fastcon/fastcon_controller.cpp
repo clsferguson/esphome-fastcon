@@ -71,6 +71,26 @@ namespace esphome
                 return false;
             std::lock_guard<std::mutex> lock(queue_mutex_);
 
+            // Wake-before-command: bulbs only listen to a light command while they
+            // are armed by a recent WAKE, so prepend one (mimics the BRmesh app,
+            // which advertises WAKE before every control frame). Skipped if a WAKE
+            // is already pending so repeated writes don't stack wakes.
+            if (this->wake_before_command_ && light_id_ >= 1 && light_id_ <= 255)
+            {
+                const bool wake_pending = std::any_of(
+                    queue_.begin(), queue_.end(),
+                    [](const Command &c) { return c.light_id == DISCOVERY_QUEUE_KEY; });
+                if (!wake_pending)
+                {
+                    std::vector<uint8_t> wake = encode_discovery_command(
+                        0, this->wake_sequence_, std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff);
+                    if (++this->wake_sequence_ == 255)
+                        this->wake_sequence_ = 1;
+                    queue_.push_back(
+                        Command{DISCOVERY_QUEUE_KEY, wake, repeat_count_, {}, ++next_generation_, 0, false, {}});
+                }
+            }
+
             // Independent single-light fades replace in place: moving each update
             // to the tail rebuilds configuration order and starves later lights.
             // Any intervening group/scene is a chronological barrier, even with

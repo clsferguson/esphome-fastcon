@@ -40,6 +40,7 @@ CONF_ADV_DURATION = "adv_duration"
 CONF_ADV_GAP = "adv_gap"
 CONF_MAX_QUEUE_SIZE = "max_queue_size"
 CONF_REPEAT_COUNT = "repeat_count"
+CONF_WAKE_BEFORE_COMMAND = "wake_before_command"
 CONF_GROUP_ID = "group_id"
 CONF_GROUP = "group"
 CONF_TX_POWER = "tx_power"
@@ -239,9 +240,8 @@ CONFIG_SCHEMA = cv.All(
                 CONF_MAX_QUEUE_SIZE, default=DEFAULT_MAX_QUEUE_SIZE
             ): cv.positive_int,
             # Broadcast each command this many times, interleaved across lights
-            cv.Optional(CONF_REPEAT_COUNT, default=DEFAULT_REPEAT_COUNT): cv.int_range(
-                min=1, max=5
-            ),
+            cv.Optional(CONF_REPEAT_COUNT, default=DEFAULT_REPEAT_COUNT): cv.int_range(min=1, max=5),
+            cv.Optional(CONF_WAKE_BEFORE_COMMAND, default=False): cv.boolean,
         }
     ).extend(cv.COMPONENT_SCHEMA),
     validate_discovery,
@@ -357,6 +357,7 @@ async def to_code(config):
     cg.add(var.set_adv_gap(config[CONF_ADV_GAP]))
     cg.add(var.set_max_queue_size(config[CONF_MAX_QUEUE_SIZE]))
     cg.add(var.set_repeat_count(config[CONF_REPEAT_COUNT]))
+    cg.add(var.set_wake_before_command(config[CONF_WAKE_BEFORE_COMMAND]))
 
 
 # Write a group number into one bulb. The bulb keeps it; group 0 removes it from its group.

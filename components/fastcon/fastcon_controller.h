@@ -151,6 +151,7 @@ namespace esphome
             void set_max_queue_size(size_t size) { max_queue_size_ = size; }
             // How many times each command is broadcast (interleaved across lights)
             void set_repeat_count(uint8_t count) { repeat_count_ = count < 1 ? 1 : count; }
+            void set_wake_before_command(bool v) { wake_before_command_ = v; }
 
             void set_mesh_key(std::array<uint8_t, 4> key) { mesh_key_ = key; configured_key_ = key; has_configured_key_ = true; }
             void set_adv_interval_min(uint16_t val) { adv_interval_min_ = val; }
@@ -340,6 +341,8 @@ namespace esphome
             mutable std::mutex queue_mutex_;
             size_t max_queue_size_{100};
             uint8_t repeat_count_{1};
+            bool wake_before_command_{false};
+            uint8_t wake_sequence_{1};
             std::vector<FastconLight *> lights_;
             std::vector<FastconLight *> groups_;
             // Queue keys outside the 1-255 light ids, so each group and each bulb's set-group

@@ -79,6 +79,22 @@ namespace esphome
             return true;
         }
 
+        // Continuous-WAKE reclaim: accept a factory OR keyed identity frame and read
+        // the key the bulb advertises in the clear at body[12..15]. An app-keyed bulb
+        // therefore reveals its existing key during its boot window, so the controller
+        // can adopt it without already knowing the key. Same type guard as
+        // decode_factory_identity; the key is simply returned instead of required.
+        bool decode_identity(const std::vector<uint8_t> &frame, std::array<uint8_t, 6> &did,
+                             std::array<uint8_t, 4> &key)
+        {
+            const size_t offset = frame.size() == 18 && frame[0] == 0xf0 && frame[1] == 0xff ? 2 : 0;
+            if (frame.size() != offset + 16 || ((frame[offset] ^ DEFAULT_ENCRYPT_KEY[0]) & 0x70) != 0x10)
+                return false;
+            std::copy_n(frame.begin() + offset + 4, 6, did.begin());
+            std::copy_n(frame.begin() + offset + 12, 4, key.begin());
+            return true;
+        }
+
         // AdysTech AddLightCallback: check the post-write identity separately
         // from status. Only match our existing assignment, never learn a key here.
         bool matches_keyed_identity(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key,

@@ -121,11 +121,13 @@ CONF_CLEAR_PAIRING = "clear_pairing"
 CONF_IDENTIFY_PENDING = "identify_pending"
 CONF_CONFIRM_PENDING = "confirm_pending"
 CONF_KEY_SWEEP = "key_sweep"
+CONF_RECLAIM = "reclaim"
 
 # Each entry provides the entity ID key, C++ type, display name and icon.
 DISCOVERY_BUTTONS = (
     (CONF_ADD_LIGHT, "FastconAddLightButton", "Add light", "mdi:lightbulb-plus"),
     (CONF_KEY_SWEEP, "FastconKeySweepButton", "Key Sweep", "mdi:magnify"),
+    (CONF_RECLAIM, "FastconReclaimButton", "Reclaim bulb", "mdi:record-circle-outline"),
     (CONF_IDENTIFY_PENDING, "FastconIdentifyPendingButton", "Identify pending light (turns on)", "mdi:lightbulb-on"),
     (CONF_CONFIRM_PENDING, "FastconConfirmPendingButton", "Confirm visible light", "mdi:check"),
     (CONF_CLEAR_PAIRING, "FastconClearPairingButton", "Clear Pairing", "mdi:link-off"),

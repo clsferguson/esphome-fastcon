@@ -27,6 +27,40 @@ int main()
     factory.resize(15);
     assert(!decode_factory_identity(factory, did));
 
+    // decode_identity: the identity frame carries the bulb's key in the clear at
+    // [12..15]. A factory bulb reveals the factory key; an app-keyed bulb reveals
+    // its mesh key, so the controller can adopt it without already knowing it.
+    {
+        std::vector<uint8_t> ident{0x4e, 1, 2, 3, 0xe8, 0x70, 0x72, 0xf2, 0xe7, 0x70,
+                                   0x2a, 0xa8, 0x5e, 0x36, 0x7b, 0xc4};
+        std::array<uint8_t, 6> d{};
+        std::array<uint8_t, 4> k{};
+        assert(decode_identity(ident, d, k));
+        assert(d[0] == 0xe8 && d[5] == 0x70);
+        assert(k == DEFAULT_ENCRYPT_KEY); // factory bulb reveals the factory key
+        // App-keyed bulb: same frame shape, mesh key advertised in the clear.
+        auto keyed = ident;
+        keyed[12] = key[0];
+        keyed[13] = key[1];
+        keyed[14] = key[2];
+        keyed[15] = key[3];
+        assert(decode_identity(keyed, d, k));
+        assert(k == key);
+        // 18-byte variant with company ID prefix.
+        auto full_ident = ident;
+        full_ident.insert(full_ident.begin(), {0xf0, 0xff});
+        assert(decode_identity(full_ident, d, k));
+        assert(k == DEFAULT_ENCRYPT_KEY);
+        // Wrong type nibble is rejected.
+        auto bad_type = keyed;
+        bad_type[0] ^= 0x70;
+        assert(!decode_identity(bad_type, d, k));
+        // Wrong length is rejected.
+        auto short_ident = keyed;
+        short_ident.resize(15);
+        assert(!decode_identity(short_ident, d, k));
+    }
+
     // Old-protocol heartbeat: factory-XOR header, mesh-XOR body. Not RF wrapped.
     std::vector<uint8_t> heartbeat{0x30, 7, 0x34, 0, 0x34, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint8_t sum = 0;

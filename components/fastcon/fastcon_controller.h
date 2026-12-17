@@ -47,11 +47,18 @@ namespace esphome
             void set_preference_key(uint32_t key) { preference_key_ = key; }
             void set_revision(const char *revision) { revision_ = revision; }
             bool apply_mesh_key(const std::string &key);
-            // Manual 10,000-key sweep (#78): recover paired lights that stay hidden.
+            // Manual 10,000-key sweep (#78): adopt lights that stay hidden.
             bool start_key_sweep();
             void stop_key_sweep();
             bool key_sweep_active() const { return key_sweep_active_; }
             uint16_t key_sweep_candidate() const { return key_sweep_candidate_; }
+            // Continuous-WAKE reclaim (#82): hold WAKE on the air (BRmesh-app /
+            // AdysTech model) so a power-cycled bulb reveals its identity frame;
+            // adopt the key it advertises, or write a fresh in-space key to a
+            // factory bulb. Never invents a key for a bulb that reveals one.
+            bool start_reclaim();
+            void stop_reclaim();
+            bool reclaim_active() const { return reclaim_active_; }
 #ifdef USE_FASTCON_DISCOVERY
             const DiscoveryRecord &discovery_record() const { return discovery_; }
             void clear_pairing();
@@ -395,6 +402,39 @@ namespace esphome
             };
             KeySweepPhase key_sweep_phase_{KeySweepPhase::SEND};
             static constexpr uint32_t KEY_SWEEP_LISTEN_MS = 300;
+
+            // Continuous-WAKE reclaim (#82). Mirrors the BRmesh app / AdysTech:
+            // hold WAKE on the air (time-sliced against short scan windows) so a
+            // freshly power-cycled bulb stays in its boot pairing window, catch its
+            // identity frame, and adopt the key it advertises in the clear -- or,
+            // for a factory bulb, write a fresh in-space key. No fresh key is ever
+            // invented for a bulb that already reveals one.
+            bool reclaim_active_{false};
+            bool reclaim_identity_seen_{false};
+            std::array<uint8_t, 6> reclaim_did_{};
+            std::array<uint8_t, 4> reclaim_key_{};
+            uint64_t reclaim_mac_{0};
+            bool reclaim_factory_{false}; // identity carried the factory key -> needs SET_KEY
+            uint32_t reclaim_started_{0};
+            enum class ReclaimPhase
+            {
+                ADV,
+                SCAN
+            };
+            ReclaimPhase reclaim_phase_{ReclaimPhase::ADV};
+            uint8_t reclaim_sequence_{1};
+            uint32_t reclaim_scan_at_{0};
+            bool reclaim_scanning_{false};
+            uint16_t reclaim_saved_adv_duration_{0};
+            static constexpr uint32_t RECLAIM_WINDOW_MS = 45000;
+            static constexpr uint32_t RECLAIM_ADV_MS = 400;
+            static constexpr uint32_t RECLAIM_SCAN_MS = 200;
+            void reclaim_loop_(uint32_t now);
+            void reclaim_adopt_();
+            void reclaim_write_key_();
+            void reclaim_finish_not_found_();
+            void reclaim_end_scan_();
+
             void key_sweep_loop_(uint32_t now);
             void queue_sweep_(uint32_t target, const std::vector<uint8_t> &data);
             void key_sweep_adopt_();

@@ -6,6 +6,9 @@
 #include "fastcon_controller.h"
 #include "fastcon_light.h"
 #include "protocol.h"
+#ifdef USE_FASTCON_DISCOVERY
+#include "fastcon_discovery_entity.h"
+#endif
 #if defined(USE_FASTCON_DISCOVERY) || defined(USE_ESP32_BLE_TRACKER)
 #include <esp_bt_device.h>
 #endif
@@ -403,6 +406,8 @@ namespace esphome
             const uint32_t now = millis();
             if (this->key_sweep_active_)
                 this->key_sweep_loop_(now);
+            if (this->reclaim_active_)
+                this->reclaim_loop_(now);
             // A synchronous start rejection leaves no advertising to stop. Bound
             // its raw-set wait here, even while discovery is using the scanner.
             if (this->adv_state_ == AdvertiseState::IDLE && this->active_command_pending_ &&
@@ -416,7 +421,7 @@ namespace esphome
                 this->finish_active_command_();
             }
 #ifdef USE_FASTCON_DISCOVERY
-            if (this->tracker_ != nullptr && !this->key_sweep_active_)
+            if (this->tracker_ != nullptr && !this->key_sweep_active_ && !this->reclaim_active_)
             {
                 if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())
                     return;
@@ -1163,6 +1168,230 @@ namespace esphome
                 this->tracker_->stop_scan();
                 this->key_sweep_scanning_ = false;
             }
+#endif
+        }
+
+        // ------------------------------------------------------------------
+        // Continuous-WAKE reclaim (#82). Mirrors the BRmesh app and AdysTech:
+        // hold WAKE on the air in short slices, alternating with brief scan
+        // windows, so a freshly power-cycled bulb stays in its boot pairing
+        // window and reveals its identity frame. The identity frame carries the
+        // bulb's key in the clear (body[12..15]): an already-keyed bulb is
+        // adopted with that very key, and a factory bulb receives a fresh key
+        // drawn from the app's 10000-key space. No key is invented for a bulb
+        // that already reveals one.
+        // ------------------------------------------------------------------
+        bool FastconController::start_reclaim()
+        {
+            if (this->reclaim_active_)
+                return true;
+            if (this->key_sweep_active_)
+            {
+                ESP_LOGW(TAG, "Reclaim busy: finish the key sweep first");
+                return false;
+            }
+#ifdef USE_FASTCON_DISCOVERY
+            if (this->pairing_active_ || this->identify_active_ || this->import_listening_)
+            {
+                ESP_LOGW(TAG, "Reclaim busy: finish pairing, identify, or import first");
+                return false;
+            }
+#endif
+            this->reclaim_saved_adv_duration_ = this->adv_duration_;
+            this->adv_duration_ = RECLAIM_ADV_MS;
+            this->reclaim_active_ = true;
+            this->reclaim_identity_seen_ = false;
+            this->reclaim_did_.fill(0);
+            this->reclaim_key_.fill(0);
+            this->reclaim_mac_ = 0;
+            this->reclaim_factory_ = false;
+            this->reclaim_started_ = millis();
+            this->reclaim_phase_ = ReclaimPhase::ADV;
+            this->reclaim_sequence_ = 1;
+            this->reclaim_scanning_ = false;
+            ESP_LOGI(TAG, "Continuous-WAKE reclaim started for %us: power-cycle a bulb now",
+                     (unsigned)(RECLAIM_WINDOW_MS / 1000));
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Reclaim: holding WAKE";
+            if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
+#endif
+            return true;
+        }
+
+        void FastconController::stop_reclaim()
+        {
+            if (!this->reclaim_active_)
+                return;
+            this->reclaim_end_scan_();
+            this->adv_duration_ = this->reclaim_saved_adv_duration_;
+            this->reclaim_active_ = false;
+            ESP_LOGI(TAG, "Reclaim stopped");
+        }
+
+        void FastconController::reclaim_end_scan_()
+        {
+#ifdef USE_FASTCON_DISCOVERY
+            if (this->tracker_ != nullptr && this->reclaim_scanning_)
+            {
+                this->tracker_->stop_scan();
+                this->reclaim_scanning_ = false;
+            }
+#endif
+        }
+
+        void FastconController::reclaim_loop_(uint32_t now)
+        {
+            if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
+                return;
+            if (now - this->reclaim_started_ >= RECLAIM_WINDOW_MS)
+            {
+                this->reclaim_finish_not_found_();
+                return;
+            }
+            if (this->reclaim_identity_seen_)
+            {
+                if (this->reclaim_factory_)
+                    this->reclaim_write_key_();
+                else
+                    this->reclaim_adopt_();
+                return;
+            }
+            switch (this->reclaim_phase_)
+            {
+            case ReclaimPhase::ADV:
+            {
+                if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                    return;
+                // Hold WAKE on the air for a full slice (AdysTech uses ~400 ms).
+                this->queue_sweep_(DISCOVERY_QUEUE_KEY,
+                    encode_discovery_command(0, this->reclaim_sequence_,
+                                            std::vector<uint8_t>(12, 0), DEFAULT_ENCRYPT_KEY, 0xff));
+                if (++this->reclaim_sequence_ == 255)
+                    this->reclaim_sequence_ = 1;
+                this->reclaim_phase_ = ReclaimPhase::SCAN;
+                break;
+            }
+            case ReclaimPhase::SCAN:
+            {
+                // Wait for the WAKE slice to finish broadcasting.
+                if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                    return;
+#ifdef USE_FASTCON_DISCOVERY
+                if (this->tracker_ != nullptr)
+                {
+                    if (!this->reclaim_scanning_)
+                    {
+                        if (this->scan_started_)
+                        {
+                            // This slice's scan already started; wait for its end.
+                            if (!this->scan_finished_)
+                                return;
+                        }
+                        else
+                        {
+                            this->reclaim_scan_at_ = now;
+                            this->scan_finished_ = false;
+                            this->scan_started_ = false;
+                            this->tracker_->start_scan();
+                            this->reclaim_scanning_ = true;
+                            return;
+                        }
+                    }
+                    else if (!this->scan_started_ && now - this->reclaim_scan_at_ >= 3000)
+                    {
+                        this->tracker_->stop_scan();
+                        this->reclaim_scanning_ = false;
+                        this->reclaim_phase_ = ReclaimPhase::ADV;
+                        return;
+                    }
+                    else if (this->scan_finished_ ||
+                             (this->scan_started_ && now - this->scan_started_at_ >= RECLAIM_SCAN_MS))
+                    {
+                        this->tracker_->stop_scan();
+                        this->reclaim_scanning_ = false;
+                    }
+                    if (this->reclaim_scanning_ || !this->scan_finished_)
+                        return;
+                }
+#endif
+                if (now - this->reclaim_scan_at_ < RECLAIM_SCAN_MS)
+                    return;
+                // Clear the finished window so the next slice opens a fresh scan.
+#ifdef USE_FASTCON_DISCOVERY
+                this->scan_started_ = false;
+                this->scan_finished_ = false;
+                this->scan_ended_at_ = 0;
+#endif
+                this->reclaim_phase_ = ReclaimPhase::ADV;
+                break;
+            }
+            }
+        }
+
+        void FastconController::reclaim_adopt_()
+        {
+            this->reclaim_end_scan_();
+            this->mesh_key_ = this->reclaim_key_;
+            this->discovery_.key = this->reclaim_key_;
+            this->discovery_.key_known = 1;
+            this->discovery_.runtime_override = 1;
+            this->discovery_.configured_key = this->configured_key_;
+            this->discovery_.candidate = 0;
+            if (!this->save_discovery_())
+                ESP_LOGW(TAG, "Reclaim adopted a key but could not save it");
+            this->adv_duration_ = this->reclaim_saved_adv_duration_;
+            this->reclaim_active_ = false;
+            this->clear_queue_for_key_change_();
+            ESP_LOGI(TAG, "Reclaim adopted the bulb's existing key %02x%02x%02x%02x",
+                     this->reclaim_key_[0], this->reclaim_key_[1], this->reclaim_key_[2], this->reclaim_key_[3]);
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Reclaim: key adopted";
+            if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
+#endif
+        }
+
+        void FastconController::reclaim_write_key_()
+        {
+            this->reclaim_end_scan_();
+            // Factory bulb: write a fresh key from the app's 10000-key space.
+            const uint16_t candidate = static_cast<uint16_t>(random_uint32() % 10000);
+            const auto key = app_mesh_key(candidate);
+            std::vector<uint8_t> inner(this->reclaim_did_.begin(), this->reclaim_did_.end());
+            inner.push_back(1); // light id
+            inner.push_back(1); // group id
+            inner.insert(inner.end(), key.begin(), key.end());
+            this->mesh_key_ = key;
+            this->queue_sweep_(DISCOVERY_QUEUE_KEY,
+                encode_discovery_command(2, this->reclaim_sequence_, inner, DEFAULT_ENCRYPT_KEY,
+                                         DEFAULT_ENCRYPT_KEY[3]));
+            if (++this->reclaim_sequence_ == 255)
+                this->reclaim_sequence_ = 1;
+            this->discovery_.key = key;
+            this->discovery_.key_known = 1;
+            this->discovery_.runtime_override = 1;
+            this->discovery_.configured_key = this->configured_key_;
+            this->discovery_.candidate = 0;
+            if (!this->save_discovery_())
+                ESP_LOGW(TAG, "Reclaim wrote a key but could not save it");
+            this->reclaim_active_ = false;
+            this->clear_queue_for_key_change_();
+            ESP_LOGI(TAG, "Reclaim wrote a fresh in-space key %02x%02x%02x%02x to a factory bulb",
+                     key[0], key[1], key[2], key[3]);
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Reclaim: key written";
+            if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
+#endif
+        }
+
+        void FastconController::reclaim_finish_not_found_()
+        {
+            this->reclaim_end_scan_();
+            this->adv_duration_ = this->reclaim_saved_adv_duration_;
+            this->reclaim_active_ = false;
+            ESP_LOGW(TAG, "Continuous-WAKE reclaim found no bulb; power-cycle a bulb and retry");
+#ifdef USE_FASTCON_DISCOVERY
+            this->pairing_state_ = "Reclaim: no bulb found";
+            if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
 #endif
         }
     } // namespace fastcon

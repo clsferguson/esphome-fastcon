@@ -129,6 +129,12 @@ namespace esphome
                 this->controller_->start_key_sweep();
         }
 
+        void FastconReclaimButton::press_action()
+        {
+            if (this->controller_ != nullptr)
+                this->controller_->start_reclaim();
+        }
+
         void FastconIdentifyPendingButton::press_action()
         {
             if (this->controller_ != nullptr)

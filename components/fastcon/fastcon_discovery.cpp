@@ -1263,7 +1263,7 @@ namespace esphome
                 this->expire_pairing_();
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->is_self_device_(device))
                 return false;
-            if (!this->key_sweep_active_ &&
+            if (!this->key_sweep_active_ && !this->reclaim_active_ &&
                 (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
                  this->discovery_.phase != DiscoveryPhase::DONE &&
                  this->discovery_.phase != DiscoveryPhase::RETAINED) ||
@@ -1276,6 +1276,23 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
+                // Continuous-WAKE reclaim: catch any identity frame and read the key the
+                // bulb advertises in the clear, so an app-keyed bulb is adopted with its
+                // existing key and a factory bulb is re-keyed with a fresh in-space key.
+                if (this->reclaim_active_ && !this->reclaim_identity_seen_)
+                {
+                    std::array<uint8_t, 4> identity_key{};
+                    if (decode_identity(frame, did, identity_key))
+                    {
+                        this->reclaim_identity_seen_ = true;
+                        this->reclaim_did_ = did;
+                        this->reclaim_key_ = identity_key;
+                        this->reclaim_mac_ = device.address_uint64();
+                        this->reclaim_factory_ = (identity_key == DEFAULT_ENCRYPT_KEY);
+                        handled = true;
+                        continue;
+                    }
+                }
                 if (this->pairing_active_ && this->pairing_confirmed_ && this->pairing_writes_ > 0 &&
                     this->pairing_target_ < this->discovery_.count &&
                     (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING))

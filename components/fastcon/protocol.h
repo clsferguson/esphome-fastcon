@@ -19,6 +19,11 @@ namespace esphome
         // Heartbeat and state decoders also accept the 24-byte whitened on-air RF tail.
         std::array<uint8_t, 4> app_mesh_key(uint16_t candidate);
         bool decode_factory_identity(const std::vector<uint8_t> &frame, std::array<uint8_t, 6> &did);
+        // Continuous-WAKE reclaim: catch any identity frame (factory OR keyed) and
+        // read the key the bulb advertises in the clear at body[12..15], so an
+        // app-keyed bulb can be adopted without already knowing its key.
+        bool decode_identity(const std::vector<uint8_t> &frame, std::array<uint8_t, 6> &did,
+                             std::array<uint8_t, 4> &key);
         bool matches_keyed_identity(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key,
                                     uint8_t expected_id);
         bool decode_heartbeat(const std::vector<uint8_t> &frame, const std::array<uint8_t, 4> &key, uint8_t &light_id);

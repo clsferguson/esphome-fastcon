@@ -410,11 +410,17 @@ namespace esphome
             // for a factory bulb, write a fresh in-space key. No fresh key is ever
             // invented for a bulb that already reveals one.
             bool reclaim_active_{false};
-            bool reclaim_identity_seen_{false};
-            std::array<uint8_t, 6> reclaim_did_{};
-            std::array<uint8_t, 4> reclaim_key_{};
-            uint64_t reclaim_mac_{0};
-            bool reclaim_factory_{false}; // identity carried the factory key -> needs SET_KEY
+            struct ReclaimIdentity
+            {
+                uint64_t mac{0};
+                std::array<uint8_t, 6> did{};
+                std::array<uint8_t, 4> key{};
+                bool factory{false};
+            };
+            // Up to four identities can be caught in one reclaim window; every
+            // caught bulb is keyed/adopted together (BRmesh-app model).
+            std::array<ReclaimIdentity, 4> reclaim_identities_{};
+            uint8_t reclaim_count_{0};
             uint32_t reclaim_started_{0};
             enum class ReclaimPhase
             {

@@ -241,6 +241,14 @@ namespace esphome
         {
             ESP_LOGI(TAG, "fastcon: rev=%s", this->revision_);
             ESP_LOGCONFIG(TAG, "Setting up Fastcon BLE Controller...");
+#if defined(USE_FASTCON_DISCOVERY) || defined(USE_ESP32_BLE_TRACKER)
+            {
+                const uint8_t *self_mac = esp_bt_dev_get_address();
+                if (self_mac != nullptr)
+                    ESP_LOGI(TAG, "Controller BLE address %02x:%02x:%02x:%02x:%02x:%02x",
+                             self_mac[0], self_mac[1], self_mac[2], self_mac[3], self_mac[4], self_mac[5]);
+            }
+#endif
             ESP_LOGCONFIG(TAG, "  Advertisement interval: %d-%d", this->adv_interval_min_, this->adv_interval_max_);
             ESP_LOGCONFIG(TAG, "  Advertisement duration: %dms", this->adv_duration_);
             ESP_LOGCONFIG(TAG, "  Advertisement gap: %dms", this->adv_gap_);
@@ -1201,11 +1209,7 @@ namespace esphome
             this->reclaim_saved_adv_duration_ = this->adv_duration_;
             this->adv_duration_ = RECLAIM_ADV_MS;
             this->reclaim_active_ = true;
-            this->reclaim_identity_seen_ = false;
-            this->reclaim_did_.fill(0);
-            this->reclaim_key_.fill(0);
-            this->reclaim_mac_ = 0;
-            this->reclaim_factory_ = false;
+            this->reclaim_count_ = 0;
             this->reclaim_started_ = millis();
             this->reclaim_phase_ = ReclaimPhase::ADV;
             this->reclaim_sequence_ = 1;
@@ -1246,20 +1250,27 @@ namespace esphome
                 return;
             if (now - this->reclaim_started_ >= RECLAIM_WINDOW_MS)
             {
-                this->reclaim_finish_not_found_();
-                return;
-            }
-            if (this->reclaim_identity_seen_)
-            {
-                // Let the radio settle first: the identity may have been caught
-                // while a WAKE slice was still advertising, and re-keying
-                // mid-flight would swap mesh_key_ under an in-progress command.
+                // Let the radio settle before processing so mesh_key_ is not
+                // swapped under an in-progress command.
                 if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
                     return;
-                if (this->reclaim_factory_)
-                    this->reclaim_write_key_();
-                else
+                if (this->reclaim_count_ == 0)
+                {
+                    this->reclaim_finish_not_found_();
+                    return;
+                }
+                bool all_same = true;
+                for (uint8_t i = 1; i < this->reclaim_count_; i++)
+                    if (this->reclaim_identities_[i].key != this->reclaim_identities_[0].key)
+                        all_same = false;
+                bool all_factory = true;
+                for (uint8_t i = 0; i < this->reclaim_count_; i++)
+                    if (this->reclaim_identities_[i].key != DEFAULT_ENCRYPT_KEY)
+                        all_factory = false;
+                if (all_same && !all_factory)
                     this->reclaim_adopt_();
+                else
+                    this->reclaim_write_key_();
                 return;
             }
             switch (this->reclaim_phase_)
@@ -1337,8 +1348,9 @@ namespace esphome
         void FastconController::reclaim_adopt_()
         {
             this->reclaim_end_scan_();
-            this->mesh_key_ = this->reclaim_key_;
-            this->discovery_.key = this->reclaim_key_;
+            const std::array<uint8_t, 4> &shared_key = this->reclaim_identities_[0].key;
+            this->mesh_key_ = shared_key;
+            this->discovery_.key = shared_key;
             this->discovery_.key_known = 1;
             this->discovery_.runtime_override = 1;
             this->discovery_.configured_key = this->configured_key_;
@@ -1348,8 +1360,9 @@ namespace esphome
             this->adv_duration_ = this->reclaim_saved_adv_duration_;
             this->reclaim_active_ = false;
             this->clear_queue_for_key_change_();
-            ESP_LOGI(TAG, "Reclaim adopted the bulb's existing key %02x%02x%02x%02x",
-                     this->reclaim_key_[0], this->reclaim_key_[1], this->reclaim_key_[2], this->reclaim_key_[3]);
+            ESP_LOGI(TAG, "Reclaim adopted the bulbs' shared key %02x%02x%02x%02x (%u bulb(s))",
+                     shared_key[0], shared_key[1], shared_key[2], shared_key[3],
+                     (unsigned)this->reclaim_count_);
 #ifdef USE_FASTCON_DISCOVERY
             this->pairing_state_ = "Reclaim: key adopted";
             if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();
@@ -1359,23 +1372,28 @@ namespace esphome
         void FastconController::reclaim_write_key_()
         {
             this->reclaim_end_scan_();
-            // Factory bulb: write a fresh key from the app's 10000-key space.
+            // Factory or mixed keys: write one fresh key from the app's
+            // 10000-key space to every caught bulb.
             const uint16_t candidate = static_cast<uint16_t>(random_uint32() % 10000);
-            const auto key = app_mesh_key(candidate);
-            std::vector<uint8_t> inner(this->reclaim_did_.begin(), this->reclaim_did_.end());
-            inner.push_back(1); // light id
-            inner.push_back(1); // group id
-            inner.insert(inner.end(), key.begin(), key.end());
-            // Clear stale queued work BEFORE enqueueing the SET_KEY:
+            const std::array<uint8_t, 4> key = app_mesh_key(candidate);
+            // Clear stale queued work BEFORE enqueueing the SET_KEYs:
             // clear_queue_for_key_change_() wipes the queue, so clearing after
-            // would drop the SET_KEY we just queued.
+            // would drop the SET_KEYs we just queued.
             this->clear_queue_for_key_change_();
             this->mesh_key_ = key;
-            this->queue_sweep_(DISCOVERY_QUEUE_KEY,
-                encode_discovery_command(2, this->reclaim_sequence_, inner, DEFAULT_ENCRYPT_KEY,
-                                         DEFAULT_ENCRYPT_KEY[3]));
-            if (++this->reclaim_sequence_ == 255)
-                this->reclaim_sequence_ = 1;
+            for (uint8_t i = 0; i < this->reclaim_count_; i++)
+            {
+                std::vector<uint8_t> inner(this->reclaim_identities_[i].did.begin(),
+                                           this->reclaim_identities_[i].did.end());
+                inner.push_back(static_cast<uint8_t>(i + 1)); // light id
+                inner.push_back(1); // group id
+                inner.insert(inner.end(), key.begin(), key.end());
+                this->queue_sweep_(DISCOVERY_QUEUE_KEY,
+                    encode_discovery_command(2, this->reclaim_sequence_, inner, DEFAULT_ENCRYPT_KEY,
+                                             DEFAULT_ENCRYPT_KEY[3]));
+                if (++this->reclaim_sequence_ == 255)
+                    this->reclaim_sequence_ = 1;
+            }
             this->discovery_.key = key;
             this->discovery_.key_known = 1;
             this->discovery_.runtime_override = 1;
@@ -1385,8 +1403,8 @@ namespace esphome
                 ESP_LOGW(TAG, "Reclaim wrote a key but could not save it");
             this->adv_duration_ = this->reclaim_saved_adv_duration_;
             this->reclaim_active_ = false;
-            ESP_LOGI(TAG, "Reclaim wrote a fresh in-space key %02x%02x%02x%02x to a factory bulb",
-                     key[0], key[1], key[2], key[3]);
+            ESP_LOGI(TAG, "Reclaim wrote a fresh in-space key %02x%02x%02x%02x to %u bulb(s)",
+                     key[0], key[1], key[2], key[3], (unsigned)this->reclaim_count_);
 #ifdef USE_FASTCON_DISCOVERY
             this->pairing_state_ = "Reclaim: key written";
             if (this->pairing_sensor_ != nullptr) this->pairing_sensor_->refresh();

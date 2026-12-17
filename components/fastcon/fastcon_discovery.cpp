@@ -1276,22 +1276,49 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
-                // Continuous-WAKE reclaim: catch any identity frame and read the key the
-                // bulb advertises in the clear, so an app-keyed bulb is adopted with its
-                // existing key and a factory bulb is re-keyed with a fresh in-space key.
-                if (this->reclaim_active_ && !this->reclaim_identity_seen_)
+                // Continuous-WAKE reclaim: catch every identity frame in the window and
+                // read the key the bulb advertises in the clear, so app-keyed bulbs are
+                // adopted with their existing key and factory bulbs are re-keyed with
+                // fresh in-space keys. Diagnostics log every 0xFFF0 frame seen.
+                if (this->reclaim_active_)
                 {
                     std::array<uint8_t, 4> identity_key{};
-                    if (decode_identity(frame, did, identity_key))
+                    if (!decode_identity(frame, did, identity_key))
                     {
-                        this->reclaim_identity_seen_ = true;
-                        this->reclaim_did_ = did;
-                        this->reclaim_key_ = identity_key;
-                        this->reclaim_mac_ = device.address_uint64();
-                        this->reclaim_factory_ = (identity_key == DEFAULT_ENCRYPT_KEY);
-                        handled = true;
+                        char hex[34];
+                        const size_t n = std::min<size_t>(frame.size(), 16);
+                        for (size_t i = 0; i < n; i++)
+                        {
+                            hex[i * 2] = "0123456789abcdef"[(frame[i] >> 4) & 0xF];
+                            hex[i * 2 + 1] = "0123456789abcdef"[frame[i] & 0xF];
+                        }
+                        hex[n * 2] = '\0';
+                        ESP_LOGI(TAG, "Reclaim non-identity 0xFFF0 from %02x:%02x:%02x:%02x:%02x:%02x len=%u: %s",
+                                 (unsigned)((device.address_uint64() >> 40) & 0xFF), (unsigned)((device.address_uint64() >> 32) & 0xFF),
+                                 (unsigned)((device.address_uint64() >> 24) & 0xFF), (unsigned)((device.address_uint64() >> 16) & 0xFF),
+                                 (unsigned)((device.address_uint64() >> 8) & 0xFF), (unsigned)(device.address_uint64() & 0xFF),
+                                 (unsigned)frame.size(), hex);
                         continue;
                     }
+                    const uint64_t mac = device.address_uint64();
+                    bool dup = false;
+                    for (uint8_t i = 0; i < this->reclaim_count_; i++)
+                        if (this->reclaim_identities_[i].mac == mac)
+                            dup = true;
+                    if (dup || this->reclaim_count_ >= 4)
+                        continue;
+                    ReclaimIdentity &slot = this->reclaim_identities_[this->reclaim_count_++];
+                    slot.mac = mac;
+                    slot.did = did;
+                    slot.key = identity_key;
+                    slot.factory = (identity_key == DEFAULT_ENCRYPT_KEY);
+                    handled = true;
+                    ESP_LOGI(TAG, "Reclaim caught %s identity mac=%02x:%02x:%02x:%02x:%02x:%02x did=%02x%02x%02x%02x%02x%02x key=%02x%02x%02x%02x",
+                             slot.factory ? "factory" : "keyed",
+                             (unsigned)((mac >> 40) & 0xFF), (unsigned)((mac >> 32) & 0xFF), (unsigned)((mac >> 24) & 0xFF),
+                             (unsigned)((mac >> 16) & 0xFF), (unsigned)((mac >> 8) & 0xFF), (unsigned)(mac & 0xFF),
+                             did[0], did[1], did[2], did[3], did[4], did[5],
+                             identity_key[0], identity_key[1], identity_key[2], identity_key[3]);
                 }
                 if (this->pairing_active_ && this->pairing_confirmed_ && this->pairing_writes_ > 0 &&
                     this->pairing_target_ < this->discovery_.count &&

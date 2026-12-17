@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sidecars": [
+    {
+      "kind": "memcore-server",
+      "pid": 3864146,
+      "owner_pid": 3864093,
+      "store": "/home/cory/codeprojects/esphome-fastcon/.memdb",
+      "command_line": "/home/cory/.local/lib/node_modules/memtrace/node_modules/@memtrace/linux-x64-noavx2/bin/memcore-server --bind 127.0.0.1:44257 --data-dir /home/cory/codeprojects/esphome-fastcon/.memdb --default-db memtrace --vector-dims 768",
+      "spawned_at": "2026-12-03T10:51:56.452354066+00:00"
+    }
+  ]
+}

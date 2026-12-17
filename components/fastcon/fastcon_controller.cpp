@@ -344,7 +344,8 @@ namespace esphome
                 break;
 #ifdef USE_FASTCON_DISCOVERY
             case ESP_GAP_BLE_SCAN_START_COMPLETE_EVT:
-                if (this->tracker_ != nullptr && (this->key_sweep_active_ || this->discovery_io_ == DiscoveryIO::SCAN))
+                if (this->tracker_ != nullptr && (this->key_sweep_active_ || this->reclaim_active_ ||
+                                                 this->discovery_io_ == DiscoveryIO::SCAN))
                 {
                     if (param->scan_start_cmpl.status == ESP_BT_STATUS_SUCCESS)
                     {
@@ -1250,6 +1251,11 @@ namespace esphome
             }
             if (this->reclaim_identity_seen_)
             {
+                // Let the radio settle first: the identity may have been caught
+                // while a WAKE slice was still advertising, and re-keying
+                // mid-flight would swap mesh_key_ under an in-progress command.
+                if (this->adv_state_ != AdvertiseState::IDLE || !this->is_queue_empty())
+                    return;
                 if (this->reclaim_factory_)
                     this->reclaim_write_key_();
                 else
@@ -1360,6 +1366,10 @@ namespace esphome
             inner.push_back(1); // light id
             inner.push_back(1); // group id
             inner.insert(inner.end(), key.begin(), key.end());
+            // Clear stale queued work BEFORE enqueueing the SET_KEY:
+            // clear_queue_for_key_change_() wipes the queue, so clearing after
+            // would drop the SET_KEY we just queued.
+            this->clear_queue_for_key_change_();
             this->mesh_key_ = key;
             this->queue_sweep_(DISCOVERY_QUEUE_KEY,
                 encode_discovery_command(2, this->reclaim_sequence_, inner, DEFAULT_ENCRYPT_KEY,
@@ -1373,8 +1383,8 @@ namespace esphome
             this->discovery_.candidate = 0;
             if (!this->save_discovery_())
                 ESP_LOGW(TAG, "Reclaim wrote a key but could not save it");
+            this->adv_duration_ = this->reclaim_saved_adv_duration_;
             this->reclaim_active_ = false;
-            this->clear_queue_for_key_change_();
             ESP_LOGI(TAG, "Reclaim wrote a fresh in-space key %02x%02x%02x%02x to a factory bulb",
                      key[0], key[1], key[2], key[3]);
 #ifdef USE_FASTCON_DISCOVERY

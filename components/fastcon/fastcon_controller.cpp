@@ -1250,6 +1250,19 @@ namespace esphome
         {
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
                 return;
+            if (now - this->reclaim_last_tel_ >= 10000)
+            {
+                this->reclaim_last_tel_ = now;
+                size_t q;
+                {
+                    std::lock_guard<std::mutex> lock(this->queue_mutex_);
+                    q = this->queue_.size();
+                }
+                ESP_LOGI(TAG, "Reclaim telemetry: heap=%u queue=%u adv=%d phase=%d scanning=%d count=%u",
+                         (unsigned)esp_get_free_heap_size(), (unsigned)q, (int)this->adv_state_,
+                         (int)this->reclaim_phase_, (int)this->reclaim_scanning_,
+                         (unsigned)this->reclaim_count_);
+            }
             if (now - this->reclaim_started_ >= RECLAIM_WINDOW_MS)
             {
                 ESP_LOGI(TAG, "Reclaim window end: free heap %u bytes, %u identities caught",

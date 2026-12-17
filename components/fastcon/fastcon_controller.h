@@ -432,6 +432,7 @@ namespace esphome
             uint32_t reclaim_scan_at_{0};
             bool reclaim_scanning_{false};
             uint16_t reclaim_saved_adv_duration_{0};
+            uint32_t reclaim_last_tel_{0};
             static constexpr uint32_t RECLAIM_WINDOW_MS = 45000;
             static constexpr uint32_t RECLAIM_ADV_MS = 400;
             static constexpr uint32_t RECLAIM_SCAN_MS = 200;

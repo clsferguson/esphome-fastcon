@@ -955,7 +955,7 @@ namespace esphome
             this->key_sweep_saved_key_ = this->mesh_key_;
             // Resume from the persisted checkpoint; a completed or exhausted run restarts at 0.
             // TEST BRANCH: fixed 51-key window centered on the known key (9238).
-            this->key_sweep_candidate_ = 0;
+            this->key_sweep_candidate_ = 9213;
             this->key_sweep_wake_sent_ = false;
             this->key_sweep_wake_round_ = false;
             this->key_sweep_heartbeat_ = false;
@@ -1104,7 +1104,7 @@ namespace esphome
 #ifdef USE_FASTCON_DISCOVERY
                     this->pairing_state_ = "Key sweep: " + std::to_string(this->key_sweep_candidate_);
 #endif
-                    if (this->key_sweep_candidate_ > 9999)
+                    if (this->key_sweep_candidate_ > 9263)
                     {
                         this->key_sweep_finish_not_found_();
                         return;

@@ -40,11 +40,12 @@ namespace esphome
                 if (manufacturer.uuid != esp32_ble_tracker::ESPBTUUID::from_uint16(0xfff0))
                     continue;
                 uint8_t id = 0, state = 0;
-                // Permissive gate (type 3 OR 5) so a type-5 reply to the
-                // all-bulbs-ON probe is never dropped mid-sweep; state
-                // adoption stays on the strict independent-status decoder.
-                const bool hb = decode_heartbeat(manufacturer.data, this->mesh_key_, id);
                 const bool hb_state = decode_heartbeat_state(manufacturer.data, this->mesh_key_, id, state);
+                // Permissive gate (type 3 OR 5) so a type-5 reply to the
+                // all-bulbs-ON probe is never dropped mid-sweep. Only during
+                // the sweep; normal operation keeps the strict decoder.
+                const bool hb = !hb_state && this->key_sweep_active_ &&
+                                decode_heartbeat(manufacturer.data, this->mesh_key_, id);
                 if (!hb && !hb_state)
                     continue;
                 handled = true;

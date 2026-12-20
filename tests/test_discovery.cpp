@@ -110,10 +110,10 @@ static std::vector<uint8_t> heartbeat(const std::array<uint8_t, 4> &key, uint8_t
 }
 
 static std::vector<uint8_t> state_heartbeat(const std::array<uint8_t, 4> &key, uint8_t id, uint8_t value,
-                                             bool safe_key_from_mesh = false)
+                                             bool safe_key_from_mesh = false, uint8_t type = 3)
 {
     const uint8_t safe_key = safe_key_from_mesh ? key[3] : id;
-    std::vector<uint8_t> frame{0x30, 1, safe_key, 0, 0x34, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> frame{uint8_t(type << 4), 1, safe_key, 0, 0x34, id, value, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint8_t checksum = 0;
     for (size_t i = 0; i < frame.size(); i++) if (i != 3) checksum += frame[i];
     frame[3] = checksum;
@@ -5009,6 +5009,26 @@ static void test_key_sweep()
     assert(stored.key_known == 1);
 }
 
+// A type-5 reply to the all-bulbs-ON probe must trigger adoption: the strict
+// decoder rejects it, only the permissive sweep gate accepts it.
+static void test_key_sweep_type5_heartbeat()
+{
+    TestController c;
+    c.set_preference_key(1);
+    c.set_mesh_key(app_mesh_key(1234));
+    c.setup();
+    assert(c.start_key_sweep());
+    c.key_sweep_candidate_ = 1;
+    sweep_send_round(c);
+    assert(!c.key_sweep_wake_round_);
+    receive(c, state_heartbeat(app_mesh_key(1), 2, 0xff, false, 5));
+    assert(c.key_sweep_heartbeat_);
+    sweep_listen_round(c);
+    assert(!c.key_sweep_active_);
+    assert(c.mesh_key_ == app_mesh_key(1));
+}
+
+// The full 10000-key sweep resumes from a persisted checkpoint; a completed run restarts at 0.
 static void test_key_sweep_checkpoint_complete()
 {
     TestController c;
@@ -5180,8 +5200,9 @@ int main(int argc, char **argv)
     if (argc == 1) { test_add_generates_shared_key_after_clear(); test_add_preserves_manual_key_after_clear(); }
     if (argc > 1 && std::string(argv[1]) == "add-generates-key") { test_add_generates_shared_key_after_clear(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "add-manual-key") { test_add_preserves_manual_key_after_clear(); return 0; }
-    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_key_sweep(); test_key_sweep_checkpoint_complete(); test_key_sweep_complete(); test_key_sweep_scans(); test_import_foreign_key_warning(); }
+    if (argc == 1) { test_app_key_generation(); test_saved_key_wins_over_new_config(); test_config_key_persistence(); test_key_space_runtime(); test_key_sweep(); test_key_sweep_type5_heartbeat(); test_key_sweep_checkpoint_complete(); test_key_sweep_complete(); test_key_sweep_scans(); test_import_foreign_key_warning(); }
     if (argc > 1 && std::string(argv[1]) == "key-sweep") { test_key_sweep(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "key-sweep-type5") { test_key_sweep_type5_heartbeat(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-sweep-checkpoint") { test_key_sweep_checkpoint_complete(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-sweep-complete") { test_key_sweep_complete(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "key-sweep-scans") { test_key_sweep_scans(); return 0; }

@@ -99,12 +99,14 @@ namespace esphome
             }
 #ifdef USE_FASTCON_DISCOVERY
             void set_discovery(esp32_ble_tracker::ESP32BLETracker *tracker, uint8_t max_lights, uint16_t timeout_s,
-                               bool exit_on_state = false)
+                               bool exit_on_state = false, uint32_t pairing_deadline_ms = 0)
             {
                 tracker_ = tracker;
                 max_lights_ = max_lights;
                 scan_timeout_ms_ = uint32_t(timeout_s) * 1000;
                 discovery_exit_on_state_ = exit_on_state;
+                if (pairing_deadline_ms != 0)
+                    this->pairing_deadline_ms_ = pairing_deadline_ms;
             }
             bool parse_device(const esp32_ble_tracker::ESPBTDevice &device) override;
             void on_scan_end() override
@@ -209,7 +211,8 @@ namespace esphome
             uint8_t free_bulb_index_() const;
             uint8_t first_pending_index_() const;
             // Deadline is independent of BLE availability; attempts never renew it.
-            static constexpr uint32_t PAIRING_DEADLINE_MS = 30000;
+            static constexpr uint32_t DEFAULT_PAIRING_DEADLINE_MS = 30000;
+            uint32_t pairing_deadline_ms_ = DEFAULT_PAIRING_DEADLINE_MS;
             // Wait for other responders before automatically claiming a singleton.
             static constexpr uint32_t PAIRING_SINGLE_GRACE_MS = 5000;
             static constexpr uint8_t PAIRING_MAX_WAKES = 12;

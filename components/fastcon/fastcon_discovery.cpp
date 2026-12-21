@@ -473,7 +473,7 @@ namespace esphome
             if (!this->import_listening_ && !this->identify_active_)
                 return;
             const bool radio_unknown = this->adv_state_ == AdvertiseState::RADIO_UNKNOWN;
-            if (!radio_unknown && millis() - this->owner_session_started_ < PAIRING_DEADLINE_MS)
+            if (!radio_unknown && millis() - this->owner_session_started_ < pairing_deadline_ms_)
                 return;
             const char *outcome = this->import_listening_ ?
                 (this->import_status_seen_ ? "import_listen_verified" : "import_listen_inconclusive") : "identify_inconclusive";
@@ -544,7 +544,7 @@ namespace esphome
 
         void FastconController::select_pairing_candidate(int32_t index)
         {
-            if (!this->pairing_active_ || millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS ||
+            if (!this->pairing_active_ || millis() - this->pairing_started_ >= pairing_deadline_ms_ ||
                 index <= 0 || static_cast<size_t>(index) > this->pairing_candidates_.size() || this->pairing_confirmed_)
             {
                 if (this->pairing_active_ && this->pairing_confirmed_)
@@ -573,7 +573,7 @@ namespace esphome
                     this->pairing_target_ = 255;
                     this->pairing_factory_seen_ = false;
                 }
-                this->report_pairing_(this->pairing_active_ && millis() - this->pairing_started_ < PAIRING_DEADLINE_MS ?
+                this->report_pairing_(this->pairing_active_ && millis() - this->pairing_started_ < pairing_deadline_ms_ ?
                     "Invalid index; select then Add light" : "Stale index; restart Add light", true);
                 this->log_owner_terminal_("pair_next", "rejected:invalid_index", millis());
                 return;
@@ -761,7 +761,7 @@ namespace esphome
             }
             if (this->pairing_active_)
             {
-                if (millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS) {
+                if (millis() - this->pairing_started_ >= pairing_deadline_ms_) {
                     this->log_owner_terminal_("pair_next", "rejected:deadline", millis());
                     return; // the next loop reports expiry; never authorize after the deadline
                 }
@@ -1263,7 +1263,7 @@ namespace esphome
             if (this->tracker_ == nullptr)
                 return this->parse_state_device_(device);
             this->expire_owner_session_();
-            if (this->pairing_active_ && millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+            if (this->pairing_active_ && millis() - this->pairing_started_ >= pairing_deadline_ms_)
                 this->expire_pairing_();
             if (this->adv_state_ == AdvertiseState::RADIO_UNKNOWN || this->is_self_device_(device))
                 return false;
@@ -1648,7 +1648,7 @@ namespace esphome
         {
             if (this->pairing_active_)
             {
-                if (now - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+                if (now - this->pairing_started_ >= pairing_deadline_ms_)
                     this->expire_pairing_();
                 else if (this->discovery_failed_)
                     this->end_pairing_("radio_error", true);

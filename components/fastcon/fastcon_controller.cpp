@@ -399,7 +399,7 @@ namespace esphome
             // Ending only drops queued work; it never starts/stops the radio here.
             if (this->pairing_active_ && this->adv_state_ == AdvertiseState::RADIO_UNKNOWN)
                 this->end_pairing_("radio_unknown", true);
-            if (this->pairing_active_ && millis() - this->pairing_started_ >= PAIRING_DEADLINE_MS)
+            if (this->pairing_active_ && millis() - this->pairing_started_ >= pairing_deadline_ms_)
                 this->expire_pairing_();
 #endif
             // Do not let discovery scans, key changes or queue writes bypass an

@@ -33,6 +33,7 @@ CONF_MESH_KEY = "mesh_key"
 CONF_DISCOVERY = "discovery"
 CONF_MAX_LIGHTS = "max_lights"
 CONF_SCAN_TIMEOUT_S = "scan_timeout_s"
+CONF_PAIR_DEADLINE_S = "pairing_deadline_s"
 CONF_EXIT_ON_STATE = "exit_on_state"
 CONF_ADV_INTERVAL_MIN = "adv_interval_min"
 CONF_ADV_INTERVAL_MAX = "adv_interval_max"
@@ -192,6 +193,7 @@ DISCOVERY_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_MAX_LIGHTS, default=4): cv.int_range(min=1, max=16),
         cv.Optional(CONF_SCAN_TIMEOUT_S, default=30): cv.int_range(min=1, max=600),
+        cv.Optional(CONF_PAIR_DEADLINE_S, default=30): cv.int_range(min=1, max=600),
         cv.Optional(CONF_EXIT_ON_STATE, default=False): cv.boolean,
         cv.GenerateID(esp32_ble_tracker.CONF_ESP32_BLE_ID): cv.use_id(
             esp32_ble_tracker.ESP32BLETracker
@@ -270,7 +272,7 @@ async def to_code(config):
         tracker = await cg.get_variable(discovery[esp32_ble_tracker.CONF_ESP32_BLE_ID])
         cg.add(var.set_discovery(
             tracker, discovery[CONF_MAX_LIGHTS], discovery[CONF_SCAN_TIMEOUT_S],
-            discovery[CONF_EXIT_ON_STATE]
+            discovery[CONF_EXIT_ON_STATE], discovery[CONF_PAIR_DEADLINE_S] * 1000
         ))
         # Operational entities: pairing visibility and reset, discovery builds only.
         mac_sensor = cg.new_Pvariable(discovery[CONF_MAC_SENSOR])

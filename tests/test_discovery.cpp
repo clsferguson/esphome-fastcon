@@ -3238,6 +3238,18 @@ static void test_issue62_candidate_bound()
     pair_tick(c,t,1000,{pair_identity(17)});
     assert(pair_state(c) == "Too many candidates; power fewer bulbs and press Add light again" && pair_writes() == 0);
 }
+// Add light after an idle/failed discovery must still see bulb identities:
+// the FAILED phase gate used to reject every frame outside a scan burst.
+static void test_issue82_add_after_failed_discovery()
+{
+    pair_mesh(0);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c,t);
+    c.discovery_.phase = DiscoveryPhase::FAILED;
+    pair_next(c);
+    assert(c.discovery_.phase == DiscoveryPhase::RETAINED);
+    pair_tick(c,t,2000,{pair_identity(4)});
+    assert(pair_candidates(c) == 1);
+}
 static void test_issue62_selection_storage_failure()
 {
     for (int failure : {0,1,2}) {
@@ -5375,6 +5387,7 @@ int main(int argc, char **argv)
         test_issue62_overflow_candidates();
         test_issue62_expiry_after_selection();
         test_issue62_selection_storage_failure();
+        test_issue82_add_after_failed_discovery();
         test_issue62_candidate_bound();
         test_issue62_reboot_after_lost_confirmation();
         test_issue62_stale_selection();
@@ -5437,6 +5450,7 @@ int main(int argc, char **argv)
         if (which == "issue62-overflow-candidates") { test_issue62_overflow_candidates(); return 0; }
         if (which == "issue62-expiry-after-selection") { test_issue62_expiry_after_selection(); return 0; }
         if (which == "issue62-selection-storage-failure") { test_issue62_selection_storage_failure(); return 0; }
+        if (which == "issue82-add-after-failed") { test_issue82_add_after_failed_discovery(); return 0; }
         if (which == "issue62-candidate-bound") { test_issue62_candidate_bound(); return 0; }
         if (which == "issue62-reboot-after-lost-confirmation") { test_issue62_reboot_after_lost_confirmation(); return 0; }
         if (which == "issue62-stale-selection") { test_issue62_stale_selection(); return 0; }

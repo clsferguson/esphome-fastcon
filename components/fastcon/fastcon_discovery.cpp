@@ -716,7 +716,11 @@ namespace esphome
             }
             // Retry only the selected saved target. Leaving FACTORY here would
             // re-enable its expired deadline and legacy multi-target provisioning.
-            if (this->discovery_.phase == DiscoveryPhase::FACTORY)
+            // A failed idle discovery leaves the phase gate shut for the explicit
+            // session; RETAINED listens for identities in every io state.
+            if (this->discovery_.phase == DiscoveryPhase::FACTORY ||
+                this->discovery_.phase == DiscoveryPhase::FAILED ||
+                this->discovery_.phase == DiscoveryPhase::RECOVERY)
                 this->discovery_.phase = DiscoveryPhase::RETAINED;
             this->pairing_operation_ = "pair_next";
             this->pairing_active_ = true;

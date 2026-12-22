@@ -1497,7 +1497,24 @@ namespace esphome
             candidate.key = new_key;
             candidate.key_known = 1;
             candidate.runtime_override = 2;
-            save_owner_discovery_(candidate);
+            // Rekeyed slots become real records so the light entities bind to them.
+            for (uint8_t id = 1; id <= this->max_lights_; id++)
+            {
+                bool found = false;
+                for (uint8_t i = 0; i < candidate.count; i++)
+                    if (candidate.bulbs[i].light_id == id)
+                        found = true;
+                if (!found && candidate.count < 16)
+                {
+                    auto &b = candidate.bulbs[candidate.count];
+                    b.light_id = id;
+                    b.claimed = 1;
+                    b.did = {};
+                    b.mac = 0;
+                    candidate.count++;
+                }
+            }
+            if (save_owner_discovery_(candidate)) this->bind_slots_();
             if (this->key_sensor_ != nullptr) this->key_sensor_->refresh();
             return writes;
         }

@@ -3281,6 +3281,7 @@ static void test_pair_rekey_all_migrates_slots()
     const auto new_key = app_mesh_key(5678);
     assert(c.rekey_all(new_key) == 4);
     assert(c.mesh_key_ == new_key);
+    assert(c.discovery_.count == 4);
     pair_tick(c, t, 5000);
     assert(int(test_advertisements.size()) >= 4);
 }

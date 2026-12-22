@@ -3250,6 +3250,27 @@ static void test_issue82_add_after_failed_discovery()
     pair_tick(c,t,2000,{pair_identity(4)});
     assert(pair_candidates(c) == 1);
 }
+// Issue 82: a keyed identity arriving after the window closed still confirms
+// the pending record; the bulb goes BLE-silent the moment it adopts the key.
+static void test_pair_late_keyed_identity_confirms_pending()
+{
+    TestController c; esp32_ble_tracker::ESP32BLETracker t;
+    auto cleared = pair_mesh(0); cleared.key = {}; cleared.key_known = 0;
+    assert(global_preferences->make_preference<DiscoveryRecord>(1, true).save(&cleared));
+    pair_boot(c, t);
+    pair_next(c);
+    pair_tick(c, t, 4000, {pair_identity(4)});
+    assert(pair_writes() == 0);
+    pair_tick(c, t, 31000, {});
+    assert(pair_writes() > 0 && c.discovery_.count == 1 && c.discovery_.bulbs[0].pending());
+    std::vector<uint8_t> frame(16, 0);
+    frame[0] = 0x4e;
+    frame[5] = static_cast<uint8_t>(c.discovery_.bulbs[0].light_id ^ c.mesh_key_[1]);
+    for (unsigned i = 0; i < 4; i++) frame[12 + i] = c.mesh_key_[i];
+    pair_tick(c, t, 12000, {frame});
+    assert(c.discovery_.bulbs[0].claimed);
+}
+
 static void test_issue62_selection_storage_failure()
 {
     for (int failure : {0,1,2}) {
@@ -3623,7 +3644,9 @@ static void test_retry_stopped_factory_empty()
     assert(std::memcmp(saved.bulbs.data(), old.bulbs.data(), sizeof(saved.bulbs)) == 0);
     const auto ads = test_advertisements.size(); const auto stopped_scans = t.starts;
     pair_tick(c,t,35000,{pair_identity(4)});
-    assert(test_advertisements.size() == ads && t.starts == stopped_scans);
+    // A pending record keeps the low-duty listener armed for late keyed
+    // confirmations; idle factory identities must not re-arm retries or ads.
+    assert(test_advertisements.size() == ads && t.starts >= stopped_scans);
 
     // No reboot, key rotation or slot reassignment is needed for confirmation.
     retry_pair(c); assert(pair_state(c) == "retrying");
@@ -5388,6 +5411,7 @@ int main(int argc, char **argv)
         test_issue62_expiry_after_selection();
         test_issue62_selection_storage_failure();
         test_issue82_add_after_failed_discovery();
+        test_pair_late_keyed_identity_confirms_pending();
         test_issue62_candidate_bound();
         test_issue62_reboot_after_lost_confirmation();
         test_issue62_stale_selection();
@@ -5451,6 +5475,7 @@ int main(int argc, char **argv)
         if (which == "issue62-expiry-after-selection") { test_issue62_expiry_after_selection(); return 0; }
         if (which == "issue62-selection-storage-failure") { test_issue62_selection_storage_failure(); return 0; }
         if (which == "issue82-add-after-failed") { test_issue82_add_after_failed_discovery(); return 0; }
+        if (which == "pair-late-keyed-identity") { test_pair_late_keyed_identity_confirms_pending(); return 0; }
         if (which == "issue62-candidate-bound") { test_issue62_candidate_bound(); return 0; }
         if (which == "issue62-reboot-after-lost-confirmation") { test_issue62_reboot_after_lost_confirmation(); return 0; }
         if (which == "issue62-stale-selection") { test_issue62_stale_selection(); return 0; }

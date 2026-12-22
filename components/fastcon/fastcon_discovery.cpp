@@ -837,6 +837,7 @@ namespace esphome
                 {
                     candidate.key = app_mesh_key(random_uint32() % 10000);
                     candidate.runtime_override = 2; // Generated, awaiting first confirmation.
+                    candidate.key_known = 1; // We hold the key; late confirmations can match.
                 }
                 if (!this->save_owner_discovery_(candidate))
                 {
@@ -1271,7 +1272,8 @@ namespace esphome
                 (((this->discovery_io_ != DiscoveryIO::SCAN && this->discovery_io_ != DiscoveryIO::STOPPING) &&
                  this->discovery_.phase != DiscoveryPhase::DONE &&
                  this->discovery_.phase != DiscoveryPhase::RETAINED) ||
-                this->discovery_failed_ || this->restart_discovery_))
+                this->discovery_failed_ ||
+                (this->restart_discovery_ && !(this->discovery_.key_known && this->first_pending_index_() != 255))))
                 return false;
             bool handled = false;
             for (const auto &manufacturer : device.get_manufacturer_datas())
@@ -1280,17 +1282,23 @@ namespace esphome
                     continue;
                 const auto &frame = manufacturer.data;
                 std::array<uint8_t, 6> did{};
-                if (this->pairing_active_ && this->pairing_confirmed_ && this->pairing_writes_ > 0 &&
-                    this->pairing_target_ < this->discovery_.count &&
-                    (this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING))
+                if ((this->discovery_io_ == DiscoveryIO::SCAN || this->discovery_io_ == DiscoveryIO::STOPPING))
                 {
-                    const auto &target = this->discovery_.bulbs[this->pairing_target_];
-                    if (target.pending() && target.mac == device.address_uint64() &&
-                        matches_keyed_identity(frame, this->mesh_key_, target.light_id))
+                    // A keyed identity confirms its pending record even after the
+                    // session window closed: the bulb goes BLE-silent the moment it
+                    // adopts the key, so the confirming frame can arrive late.
+                    for (uint8_t i = 0; i < this->discovery_.count; i++)
                     {
-                        this->confirm_bulb_(this->pairing_target_);
-                        this->end_pairing_(this->discovery_failed_ ? "storage_error" : "success", this->discovery_failed_);
-                        return true;
+                        const auto &target = this->discovery_.bulbs[i];
+                        if ((!this->pairing_active_ || i == this->pairing_target_) && target.pending() &&
+                            target.mac == device.address_uint64() &&
+                            matches_keyed_identity(frame, this->mesh_key_, target.light_id))
+                        {
+                            this->confirm_bulb_(i);
+                            if (this->pairing_active_ && i == this->pairing_target_)
+                                this->end_pairing_(this->discovery_failed_ ? "storage_error" : "success", this->discovery_failed_);
+                            return true;
+                        }
                     }
                 }
                 if (this->pairing_active_ && decode_factory_identity(frame, did))
@@ -1707,7 +1715,8 @@ namespace esphome
                 }
             }
             if (!this->pairing_active_ && (this->discovery_.phase == DiscoveryPhase::DONE || this->discovery_.phase == DiscoveryPhase::RETAINED) &&
-                !this->discovery_stopped_ && (this->claimed_count_() > 0 || this->import_listening_ || this->identify_active_))
+                !this->discovery_stopped_ && (this->claimed_count_() > 0 || this->import_listening_ || this->identify_active_ ||
+                                              (this->first_pending_index_() != 255 && this->discovery_.key_known)))
             {
                 // Inactive provisioning: briefly listen for saved bulb telemetry, then rest.
                 switch (this->discovery_io_)

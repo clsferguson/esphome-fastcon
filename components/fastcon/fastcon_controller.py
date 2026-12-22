@@ -458,7 +458,7 @@ async def set_mesh_key_to_code(config, action_id, template_arg, args):
     cv.Schema(
         {
             cv.GenerateID(): cv.use_id(FastconController),
-            cv.Required("macs"): cv.templatable(cv.ensure_list(cv.string)),
+            cv.Required("macs"): cv.templatable(cv.string),
         }
     ),
     synchronous=True,
@@ -466,7 +466,7 @@ async def set_mesh_key_to_code(config, action_id, template_arg, args):
 async def assign_macs_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
-    macs = await cg.templatable(config["macs"], args, cg.std_vector(cg.std_string))
+    macs = await cg.templatable(config["macs"], args, cg.std_string)
     cg.add(var.set_macs(macs))
     return var
 

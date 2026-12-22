@@ -102,6 +102,7 @@ namespace esphome
             uint8_t rekey_all(const std::array<uint8_t, 4> &new_key);
             bool rekey_all_text(const std::string &text);
             // Seed slot DIDs from QR-known MAC hex strings so SET_KEY carries real MACs.
+            void assign_macs_csv(const std::string &csv);
             void assign_macs(const std::vector<std::string> &macs);
 #ifdef USE_FASTCON_DISCOVERY
             void set_discovery(esp32_ble_tracker::ESP32BLETracker *tracker, uint8_t max_lights, uint16_t timeout_s,
@@ -445,8 +446,8 @@ namespace esphome
         class AssignMacsAction : public Action<Ts...>, public Parented<FastconController>
         {
         public:
-            TEMPLATABLE_VALUE(std::vector<std::string>, macs)
-            void play(const Ts &...x) override { this->parent_->assign_macs(this->macs_.value(x...)); }
+            TEMPLATABLE_VALUE(std::string, macs)
+            void play(const Ts &...x) override { this->parent_->assign_macs_csv(this->macs_.value(x...)); }
         };
 
         template <typename... Ts>

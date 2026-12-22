@@ -1475,6 +1475,24 @@ namespace esphome
             return true;
         }
 
+        void FastconController::assign_macs_csv(const std::string &csv)
+        {
+            std::vector<std::string> macs;
+            size_t start = 0;
+            while (start <= csv.size())
+            {
+                size_t comma = csv.find(',', start);
+                if (comma == std::string::npos)
+                {
+                    macs.push_back(csv.substr(start));
+                    break;
+                }
+                macs.push_back(csv.substr(start, comma - start));
+                start = comma + 1;
+            }
+            assign_macs(macs);
+        }
+
         void FastconController::assign_macs(const std::vector<std::string> &macs)
         {
             auto candidate = this->discovery_;

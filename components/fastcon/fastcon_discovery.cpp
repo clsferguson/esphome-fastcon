@@ -1467,6 +1467,41 @@ namespace esphome
             this->queue_.push_back(Command{target, data, 1, {}, ++next_generation_});
         }
 
+        bool FastconController::rekey_all_text(const std::string &text)
+        {
+            std::array<uint8_t, 4> key{};
+            if (!parse_mesh_key(text, key) || !is_app_key(key)) return false;
+            rekey_all(key);
+            return true;
+        }
+
+        uint8_t FastconController::rekey_all(const std::array<uint8_t, 4> &new_key)
+        {
+            uint8_t writes = 0;
+            for (uint8_t id = 1; id <= this->max_lights_; id++)
+            {
+                std::array<uint8_t, 6> did{};
+                for (uint8_t i = 0; i < this->discovery_.count; i++)
+                    if (this->discovery_.bulbs[i].light_id == id)
+                        did = this->discovery_.bulbs[i].did;
+                std::vector<uint8_t> inner(did.begin(), did.end());
+                inner.push_back(id);
+                inner.push_back(1);
+                inner.insert(inner.end(), new_key.begin(), new_key.end());
+                this->queue_discovery_(DISCOVERY_QUEUE_KEY,
+                    encode_discovery_command(2, this->discovery_sequence_, inner, this->mesh_key_, this->mesh_key_[3]));
+                writes++;
+            }
+            this->mesh_key_ = new_key;
+            auto candidate = this->discovery_;
+            candidate.key = new_key;
+            candidate.key_known = 1;
+            candidate.runtime_override = 2;
+            save_owner_discovery_(candidate);
+            if (this->key_sensor_ != nullptr) this->key_sensor_->refresh();
+            return writes;
+        }
+
         void FastconController::send_discovery_round_()
         {
             this->discovery_adv_duration_ = this->adv_duration_;

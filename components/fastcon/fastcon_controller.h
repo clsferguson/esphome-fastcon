@@ -97,6 +97,10 @@ namespace esphome
                 return true;
 #endif
             }
+            // Migrate every slot to a new key under the current runtime key.
+            // Silent app-keyed bulbs answer keyed SET_KEY even without emitting.
+            uint8_t rekey_all(const std::array<uint8_t, 4> &new_key);
+            bool rekey_all_text(const std::string &text);
 #ifdef USE_FASTCON_DISCOVERY
             void set_discovery(esp32_ble_tracker::ESP32BLETracker *tracker, uint8_t max_lights, uint16_t timeout_s,
                                bool exit_on_state = false, uint32_t pairing_deadline_ms = 0)
@@ -425,6 +429,14 @@ namespace esphome
         public:
             TEMPLATABLE_VALUE(std::string, key)
             void play(const Ts &...x) override { this->parent_->apply_mesh_key(this->key_.value(x...)); }
+        };
+
+        template <typename... Ts>
+        class RekeyAllAction : public Action<Ts...>, public Parented<FastconController>
+        {
+        public:
+            TEMPLATABLE_VALUE(std::string, key)
+            void play(const Ts &...x) override { this->parent_->rekey_all_text(this->key_.value(x...)); }
         };
 
         template <typename... Ts>

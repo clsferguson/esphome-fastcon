@@ -92,6 +92,9 @@ SetGroupAction = fastcon_ns.class_(
 SetMeshKeyAction = fastcon_ns.class_(
     "SetMeshKeyAction", automation.Action, cg.Parented.template(FastconController)
 )
+RekeyAllAction = fastcon_ns.class_(
+    "RekeyAllAction", automation.Action, cg.Parented.template(FastconController)
+)
 KeySweepAction = fastcon_ns.class_(
     "KeySweepAction", automation.Action, cg.Parented.template(FastconController)
 )
@@ -419,6 +422,17 @@ async def assign_members_to_code(config, action_id, template_arg, args):
 @automation.register_action(
     "fastcon.set_mesh_key",
     SetMeshKeyAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(FastconController),
+            cv.Required(CONF_MESH_KEY): cv.templatable(_sensitive(validate_action_key)),
+        }
+    ),
+    synchronous=True,
+)
+@automation.register_action(
+    "fastcon.rekey_all",
+    RekeyAllAction,
     cv.Schema(
         {
             cv.GenerateID(): cv.use_id(FastconController),

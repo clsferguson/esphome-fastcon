@@ -3271,6 +3271,20 @@ static void test_pair_late_keyed_identity_confirms_pending()
     assert(c.discovery_.bulbs[0].claimed);
 }
 
+// Issue 82: rekey_all migrates every slot to a new key under the runtime key,
+// so silent app-keyed bulbs can be claimed without identity emission.
+static void test_pair_rekey_all_migrates_slots()
+{
+    pair_mesh(1);
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    c.set_mesh_key(app_mesh_key(9238));
+    const auto new_key = app_mesh_key(5678);
+    assert(c.rekey_all(new_key) == 4);
+    assert(c.mesh_key_ == new_key);
+    pair_tick(c, t, 5000);
+    assert(int(test_advertisements.size()) >= 4);
+}
+
 static void test_issue62_selection_storage_failure()
 {
     for (int failure : {0,1,2}) {
@@ -5412,6 +5426,7 @@ int main(int argc, char **argv)
         test_issue62_selection_storage_failure();
         test_issue82_add_after_failed_discovery();
         test_pair_late_keyed_identity_confirms_pending();
+        test_pair_rekey_all_migrates_slots();
         test_issue62_candidate_bound();
         test_issue62_reboot_after_lost_confirmation();
         test_issue62_stale_selection();
@@ -5476,6 +5491,7 @@ int main(int argc, char **argv)
         if (which == "issue62-selection-storage-failure") { test_issue62_selection_storage_failure(); return 0; }
         if (which == "issue82-add-after-failed") { test_issue82_add_after_failed_discovery(); return 0; }
         if (which == "pair-late-keyed-identity") { test_pair_late_keyed_identity_confirms_pending(); return 0; }
+        if (which == "pair-rekey-all") { test_pair_rekey_all_migrates_slots(); return 0; }
         if (which == "issue62-candidate-bound") { test_issue62_candidate_bound(); return 0; }
         if (which == "issue62-reboot-after-lost-confirmation") { test_issue62_reboot_after_lost_confirmation(); return 0; }
         if (which == "issue62-stale-selection") { test_issue62_stale_selection(); return 0; }

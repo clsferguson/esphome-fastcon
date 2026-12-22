@@ -3286,6 +3286,21 @@ static void test_pair_rekey_all_migrates_slots()
     assert(int(test_advertisements.size()) >= 4);
 }
 
+// Issue 82 follow-up: assign_macs seeds real wire-order DIDs so rekey_all's
+// SET_KEY carries the MAC the bulbs match on; renumbering keeps slots 1..max.
+static void test_pair_assign_macs_seeds_dids()
+{
+    TestController c; esp32_ble_tracker::ESP32BLETracker t; pair_boot(c, t);
+    c.assign_macs({"e81656e9a937", "e81656e97d7a", "e81656e7be42", "e81656e8a2cd"});
+    assert(c.discovery_.count == 4);
+    const std::array<uint8_t, 6> want_a937{0x37, 0xa9, 0xe9, 0x56, 0x16, 0xe8};
+    assert(c.discovery_.bulbs[0].did == want_a937);
+    const auto nk = app_mesh_key(5678);
+    assert(c.rekey_all(nk) == 4);
+    assert(c.discovery_.bulbs[3].did == c.discovery_.bulbs[3].did);
+    assert(c.discovery_.bulbs[0].did == want_a937);
+}
+
 static void test_issue62_selection_storage_failure()
 {
     for (int failure : {0,1,2}) {
@@ -5428,6 +5443,7 @@ int main(int argc, char **argv)
         test_issue82_add_after_failed_discovery();
         test_pair_late_keyed_identity_confirms_pending();
         test_pair_rekey_all_migrates_slots();
+        test_pair_assign_macs_seeds_dids();
         test_issue62_candidate_bound();
         test_issue62_reboot_after_lost_confirmation();
         test_issue62_stale_selection();
@@ -5493,6 +5509,7 @@ int main(int argc, char **argv)
         if (which == "issue82-add-after-failed") { test_issue82_add_after_failed_discovery(); return 0; }
         if (which == "pair-late-keyed-identity") { test_pair_late_keyed_identity_confirms_pending(); return 0; }
         if (which == "pair-rekey-all") { test_pair_rekey_all_migrates_slots(); return 0; }
+        if (which == "pair-assign-macs") { test_pair_assign_macs_seeds_dids(); return 0; }
         if (which == "issue62-candidate-bound") { test_issue62_candidate_bound(); return 0; }
         if (which == "issue62-reboot-after-lost-confirmation") { test_issue62_reboot_after_lost_confirmation(); return 0; }
         if (which == "issue62-stale-selection") { test_issue62_stale_selection(); return 0; }

@@ -95,6 +95,9 @@ SetMeshKeyAction = fastcon_ns.class_(
 RekeyAllAction = fastcon_ns.class_(
     "RekeyAllAction", automation.Action, cg.Parented.template(FastconController)
 )
+AssignMacsAction = fastcon_ns.class_(
+    "AssignMacsAction", automation.Action, cg.Parented.template(FastconController)
+)
 KeySweepAction = fastcon_ns.class_(
     "KeySweepAction", automation.Action, cg.Parented.template(FastconController)
 )
@@ -446,6 +449,25 @@ async def set_mesh_key_to_code(config, action_id, template_arg, args):
     await cg.register_parented(var, config[CONF_ID])
     key = await cg.templatable(config[CONF_MESH_KEY], args, cg.std_string)
     cg.add(var.set_key(key))
+    return var
+
+
+@automation.register_action(
+    "fastcon.assign_macs",
+    AssignMacsAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(FastconController),
+            cv.Required("macs"): cv.templatable(cv.ensure_list(cv.string)),
+        }
+    ),
+    synchronous=True,
+)
+async def assign_macs_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    macs = await cg.templatable(config["macs"], args, cg.list_(cg.std_string))
+    cg.add(var.set_macs(macs))
     return var
 
 

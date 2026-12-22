@@ -1475,6 +1475,39 @@ namespace esphome
             return true;
         }
 
+        void FastconController::assign_macs(const std::vector<std::string> &macs)
+        {
+            auto candidate = this->discovery_;
+            for (size_t i = 0; i < macs.size() && i < 16; i++)
+            {
+                std::array<uint8_t, 6> d{};
+                bool ok = macs[i].size() == 12;
+                for (int k = 0; ok && k < 6; k++)
+                {
+                    int v = 0;
+                    if (sscanf(macs[i].c_str() + 2 * k, "%2x", &v) != 1)
+                        ok = false;
+                    else
+                        d[5 - k] = (uint8_t)v;
+                }
+                if (!ok) continue;
+                if (i < candidate.count)
+                {
+                    candidate.bulbs[i].did = d;
+                    candidate.bulbs[i].claimed = 1;
+                }
+                else
+                {
+                    auto &b = candidate.bulbs[candidate.count];
+                    b.light_id = (uint8_t)(i + 1);
+                    b.did = d;
+                    b.claimed = 1;
+                    candidate.count++;
+                }
+            }
+            if (save_owner_discovery_(candidate)) this->bind_slots_();
+        }
+
         uint8_t FastconController::rekey_all(const std::array<uint8_t, 4> &new_key)
         {
             uint8_t writes = 0;
